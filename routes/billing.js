@@ -300,10 +300,31 @@ router.get("/spotlight-purchases", verifyToken, checkAdminRole, async (req, res)
     const invoicesQuery = `SELECT * FROM teacher_invoices`;
     const invoicesResult = await client.execute(invoicesQuery, [], { prepare: true });
 
+    // Normalize a stored/declared spotlight type to subject | skill | both
+    const normalizeType = (raw) => {
+      const t = String(raw || "").toLowerCase();
+      if (t.includes("both")) return "both";
+      if (t.includes("skill")) return "skill";
+      if (t.includes("subject")) return "subject";
+      return "N/A";
+    };
+
+    const teacherNames = new Map();
     const purchases = [];
     for (const row of invoicesResult.rows) {
       const planTitle = row.plan_title || "";
       if (!planTitle.toLowerCase().includes("spotlight")) continue;
+
+      // Referral rewards are written by /payments/redeem-free-spotlight with a REFERRAL_MILESTONE_* marker;
+      // everything else is a normal (paid) purchase from the Spotlight screen
+      const paymentId = row.razorpay_payment_id || "";
+      const isReferral = paymentId.startsWith("REFERRAL_MILESTONE_") || planTitle.startsWith("Referral Reward");
+      const rewardMonths = row.duration_days ? Math.round(row.duration_days / 30) : null;
+
+      // Type actually bought with this invoice (description ends with "(skill|subject|both)").
+      // spotlight_states may have been merged to 'both' by a later purchase, so it's only a fallback.
+      const descMatch = (row.description || "").match(/\(([^)]+)\)\s*$/);
+      const invoiceType = descMatch ? normalizeType(descMatch[1]) : "N/A";
 
       // Get spotlight states for this invoice
       let purchasedStates = [];
@@ -312,29 +333,28 @@ router.get("/spotlight-purchases", verifyToken, checkAdminRole, async (req, res)
         const statesResult = await client.execute(statesQuery, [row.invoice_id], { prepare: true });
         purchasedStates = statesResult.rows.map((r) => ({
           state: r.state || "N/A",
-          spotlightType: r.spotlight_type || "N/A",
+          spotlightType: invoiceType !== "N/A" ? invoiceType : normalizeType(r.spotlight_type),
         }));
       } catch (stateErr) {
         console.warn("⚠️ spotlight_states query skipped:", stateErr.message);
       }
 
-      // Extract spotlight type from description if no states found
-      let spotlightType = "N/A";
-      if (purchasedStates.length === 0 && row.description) {
-        const match = row.description.match(/\(([^)]+)\)$/);
-        if (match) spotlightType = match[1];
-      }
+      const spotlightType = invoiceType;
 
-      // Get teacher name from teachers1
-      let teacherName = row.teacher_email?.split("@")[0] || "Unknown";
-      try {
-        const teacherQuery = `SELECT name FROM teachers1 WHERE email = ? ALLOW FILTERING`;
-        const teacherResult = await client.execute(teacherQuery, [row.teacher_email], { prepare: true });
-        if (teacherResult.rowLength > 0) {
-          teacherName = teacherResult.rows[0].name;
+      // Get teacher name from teachers1 (cached per email)
+      let teacherName = teacherNames.get(row.teacher_email);
+      if (teacherName === undefined) {
+        teacherName = row.teacher_email?.split("@")[0] || "Unknown";
+        try {
+          const teacherQuery = `SELECT name FROM teachers1 WHERE email = ? ALLOW FILTERING`;
+          const teacherResult = await client.execute(teacherQuery, [row.teacher_email], { prepare: true });
+          if (teacherResult.rowLength > 0) {
+            teacherName = teacherResult.rows[0].name;
+          }
+        } catch (e) {
+          // keep fallback name
         }
-      } catch (e) {
-        // keep fallback name
+        teacherNames.set(row.teacher_email, teacherName);
       }
 
       // Use spotlight_states if available, otherwise fall back to invoice location
@@ -355,6 +375,8 @@ router.get("/spotlight-purchases", verifyToken, checkAdminRole, async (req, res)
           status: (row.status || "N/A").charAt(0).toUpperCase() + (row.status || "N/A").slice(1),
           date: row.date ? new Date(row.date).toISOString().split("T")[0] : "N/A",
           planTitle,
+          source: isReferral ? "referral" : "purchase",
+          rewardMonths,
           invoiceId: row.invoice_id?.toString() || "",
         });
       }

@@ -6,6 +6,7 @@ const axios = require('axios')
 const cassandra= require('cassandra-driver')
 const verifyToken = require('../../utils/verifyToken');
 const { v4: uuidv4 } = require('uuid');
+const { MILESTONES } = require('../../utils/referralMilestones');
 
 // Helper to create class invoice after successful payment
 // Create Razorpay order
@@ -172,6 +173,144 @@ router.post('/verify-payment-spotlight', verifyToken, async (req, res) => {
   } catch (err) {
     console.error('Error verifying payment:', err);
     res.status(500).json({ error: 'Failed to verify payment' });
+  }
+});
+
+// POST /api/payments/redeem-free-spotlight – activates a free per-state spotlight for a reached referral milestone.
+// Writes the same rows as verify-payment-spotlight (teachers1, teacher_invoices, spotlight_states), with ₹0 amounts.
+router.post('/redeem-free-spotlight', verifyToken, async (req, res) => {
+  try {
+    const email = req.user?.email;
+    if (!email) return res.status(401).json({ success: false, message: 'Unauthorized' });
+
+    const { state, city, durationMonths, spotlightType } = req.body;
+    if (!state || typeof state !== 'string') {
+      return res.status(400).json({ success: false, message: 'Please select a state' });
+    }
+
+    // Duration must correspond to a defined milestone
+    const months = parseInt(durationMonths, 10);
+    const milestone = MILESTONES.find(m => m.months === months);
+    if (!milestone) {
+      return res.status(400).json({ success: false, message: 'Invalid spotlight duration' });
+    }
+
+    // Referral milestone must actually be reached
+    const userResult = await client.execute(
+      `SELECT referral_count FROM users WHERE email = ? ALLOW FILTERING`,
+      [email], { prepare: true }
+    );
+    const referralCount = userResult.rowLength > 0 ? (userResult.rows[0].referral_count || 0) : 0;
+    if (referralCount < milestone.count) {
+      return res.status(403).json({
+        success: false,
+        message: `You need ${milestone.count} successful referrals to redeem this reward`,
+      });
+    }
+
+    // Each milestone can be redeemed only once (tracked via the invoice's payment id marker)
+    const redemptionMarker = milestone.marker;
+    const invoicesResult = await client.execute(
+      `SELECT razorpay_payment_id FROM teacher_invoices WHERE teacher_email = ?`,
+      [email], { prepare: true }
+    );
+    if (invoicesResult.rows.some(r => r.razorpay_payment_id === redemptionMarker)) {
+      return res.status(409).json({ success: false, message: 'This reward has already been redeemed' });
+    }
+
+    // Teacher name is part of the teachers1 primary key
+    const nameResult = await client.execute(
+      `SELECT name, subscription_expiry FROM teachers1 WHERE email = ? ALLOW FILTERING`,
+      [email], { prepare: true }
+    );
+    if (nameResult.rowLength === 0) {
+      return res.status(404).json({ success: false, message: 'Teacher profile not found' });
+    }
+    const teacherName = nameResult.rows[0].name;
+    const currentGlobalExpiry = nameResult.rows[0].subscription_expiry ? new Date(nameResult.rows[0].subscription_expiry) : null;
+
+    // Normalize the spotlight type exactly like the paid flow: skill, subject, or both
+    const rawSpotlightType = spotlightType ? String(spotlightType).toLowerCase() : '';
+    const normalizedSpotlightType =
+      rawSpotlightType.includes('skill') ? 'skill' :
+      rawSpotlightType.includes('subject') ? 'subject' : 'both';
+
+    // A spotlight type that's already active in this state can't be redeemed again
+    const now = new Date();
+    const existingResult = await client.execute(
+      `SELECT state, spotlight_type, expiry FROM spotlight_states WHERE teacher_email = ?`,
+      [email], { prepare: true }
+    );
+    const normalizedState = state.trim().toLowerCase();
+    let hasExistingSkill = false;
+    let hasExistingSubject = false;
+    for (const row of existingResult.rows) {
+      if (String(row.state || '').trim().toLowerCase() !== normalizedState) continue;
+      if (!row.expiry || new Date(row.expiry) <= now) continue;
+      const type = String(row.spotlight_type || '').toLowerCase();
+      if (type === 'skill' || type === 'both') hasExistingSkill = true;
+      if (type === 'subject' || type === 'both') hasExistingSubject = true;
+    }
+    const wantsSkill = normalizedSpotlightType === 'skill' || normalizedSpotlightType === 'both';
+    const wantsSubject = normalizedSpotlightType === 'subject' || normalizedSpotlightType === 'both';
+    if ((wantsSkill && hasExistingSkill) || (wantsSubject && hasExistingSubject)) {
+      const taken = hasExistingSkill && hasExistingSubject ? 'Skill and Subject spotlights are'
+        : hasExistingSkill ? 'Skill spotlight is' : 'Subject spotlight is';
+      return res.status(409).json({ success: false, message: `${taken} already active in ${state}` });
+    }
+    // Combine with the other type already active in this state, like the paid flow does
+    const finalSpotlightType = (wantsSkill || hasExistingSkill) && (wantsSubject || hasExistingSubject)
+      ? 'both' : normalizedSpotlightType;
+
+    const expiry = new Date(now);
+    expiry.setMonth(expiry.getMonth() + months);
+    const durationDays = Math.round((expiry - now) / (24 * 60 * 60 * 1000));
+
+    // teachers1: global spotlight flag (never shorten a longer existing subscription)
+    const globalExpiry = currentGlobalExpiry && currentGlobalExpiry > expiry ? currentGlobalExpiry : expiry;
+    await client.execute(
+      `UPDATE teachers1 SET isspotlight = true, spotlight_type = ?, subscription_expiry = ? WHERE email = ? AND name = ?`,
+      [finalSpotlightType, globalExpiry, email, teacherName], { prepare: true }
+    );
+
+    // teacher_invoices: ₹0 record so it shows in Billing and the admin spotlight list
+    const invoiceId = uuidv4();
+    const today = now.toISOString().split('T')[0];
+    await client.execute(`
+      INSERT INTO teacher_invoices (
+        invoice_id, teacher_email, plan_title,
+        subtotal, platform_fee, gst, total_amount, currency,
+        status, date, due_date, description, razorpay_payment_id,
+        created_at, location_state, location_city, duration_days
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [
+      invoiceId,
+      email,
+      `Referral Reward - ${months} Months Spotlight`,
+      0, 0, 0, 0,
+      'INR',
+      'free',
+      today,
+      today,
+      `Spotlight promotion in ${city ? `${city}, ` : ''}${state} – ${months} months referral reward (${normalizedSpotlightType})`,
+      redemptionMarker,
+      now,
+      state,
+      city || null,
+      durationDays,
+    ], { prepare: true });
+
+    // spotlight_states: the per-state row the Spotlight screen and student listings read
+    await client.execute(
+      `INSERT INTO spotlight_states (teacher_email, state, spotlight_type, expiry, invoice_id) VALUES (?, ?, ?, ?, ?)`,
+      [email, state, finalSpotlightType, expiry, invoiceId], { prepare: true }
+    );
+
+    console.log(`✅ Free referral spotlight (${months}m) activated for ${email} in ${state} until ${expiry.toISOString()}`);
+    res.json({ success: true, message: 'Spotlight activated successfully.', invoiceId, expiry });
+  } catch (err) {
+    console.error('Error redeeming free spotlight:', err);
+    res.status(500).json({ success: false, message: 'Failed to redeem spotlight' });
   }
 });
 

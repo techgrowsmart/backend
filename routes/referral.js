@@ -16,11 +16,7 @@ function generateReferralCode(userId) {
 }
 
 // Milestone definitions: count -> months of free subscription
-const MILESTONES = [
-    { count: 7,  months: 3 },   // 3 months free
-    { count: 12, months: 6 },   // 6 months free
-    { count: 20, months: 12 },  // 1 year free
-];
+const { MILESTONES } = require('../utils/referralMilestones');
 
 // Helper: activate spotlight for a teacher
 async function activateSpotlight(email, name, months) {
@@ -120,11 +116,24 @@ router.get('/referral/info', verifyToken, async (req, res) => {
             }
         }
         
-        // Prepare milestone data for frontend display (with achieved flags)
+        // Milestones already redeemed as a free spotlight (marked on the invoice's payment id)
+        const redeemedMarkers = new Set();
+        if (userRole === 'teacher') {
+            const invoicesResult = await client.execute(
+                `SELECT razorpay_payment_id FROM teacher_invoices WHERE teacher_email = ?`,
+                [userEmail], { prepare: true }
+            );
+            for (const row of invoicesResult.rows) {
+                if (row.razorpay_payment_id) redeemedMarkers.add(row.razorpay_payment_id);
+            }
+        }
+
+        // Prepare milestone data for frontend display (with achieved / redeemed flags)
         const milestones = MILESTONES.map(m => ({
             target: m.count,
             reward: `${m.months} months free subscription`,
-            achieved: referralCount >= m.count
+            achieved: referralCount >= m.count,
+            redeemed: redeemedMarkers.has(m.marker)
         }));
         
         res.json({
