@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const verifyToken = require("../utils/verifyToken");
 const client = require("../config/db");
+const { notifyBroadcast } = require("../utils/chatNotifications");
 
 // Helper function to normalize className for skills subjects
 function normalizeClassName(className) {
@@ -967,6 +968,17 @@ router.post("/send", verifyToken, async (req, res) => {
         } catch (socketErr) {
             console.warn('⚠️ Socket emit failed:', socketErr.message);
         }
+
+        // Bell notification for each subscribed student (does not delay the reply)
+        notifyBroadcast({
+            teacherEmail,
+            teacherName: req.user.name,
+            subject: subjectName,
+            className: matchedClassName || classNameValue,
+            boardOrUniversity,
+            groupId: resolvedGroupId,
+            studentEmails
+        });
 
         res.status(200).json({
             success: true,

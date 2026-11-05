@@ -184,7 +184,21 @@ router.get('/teacher-requests', verifyToken, async (req, res) => {
         const requestsWithProfiles = await Promise.all(
           result.rows.map(async (row) => {
             let studentInfo = {};
-            
+
+            // Student's state comes from the `student` table (same source as the admin dashboard analytics)
+            let studentState = null;
+            try {
+              const stateResult = await client.execute(
+                'SELECT state FROM student WHERE email = ? LIMIT 1',
+                [row.student_email],
+                { prepare: true }
+              );
+              const raw = stateResult.rows?.[0]?.state;
+              studentState = raw && raw.trim() ? raw.trim() : null;
+            } catch (stateError) {
+              console.error('❌ Error fetching student state:', stateError.message);
+            }
+
             // Always try to fetch student profile data from users table first, then students table
             try {
               let studentResult = null;
@@ -256,6 +270,7 @@ router.get('/teacher-requests', verifyToken, async (req, res) => {
               charge: row.charge,
               status: row.status,
               timestamp: row.created_at,
+              studentState,
               studentInfo: studentInfo,
               teacherResponse: row.teacher_response
             };

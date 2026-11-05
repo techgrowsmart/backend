@@ -1,4 +1,14 @@
 const cassandra = require('cassandra-driver');
+const { ensureMetadataColumn } = require('../utils/chatNotifications');
+
+const parseMetadata = (value) => {
+  if (!value) return null;
+  try { return JSON.parse(value); } catch { return null; }
+};
+
+// "?exclude_types=a,b" -> Set {a, b}
+const parseExcludedTypes = (value) =>
+  new Set(String(value || '').split(',').map((t) => t.trim()).filter(Boolean));
 
 const client = new cassandra.Client({ 
   keyspace: process.env.ASTRA_DB_KEYSPACE, 
@@ -85,7 +95,8 @@ exports.getNotifications = async (req, res) => {
         
         // Single query to get all relevant notifications
         const placeholders = queryParams.map(() => '?').join(', ');
-        const query = `SELECT id, sender_name, avatar_url, message, created_at, target_user_email, target_type FROM notifications WHERE target_user_email IN (${placeholders}) ALLOW FILTERING`;
+        const hasMetadata = await ensureMetadataColumn();
+        const query = `SELECT id, sender_name, avatar_url, message, created_at, target_user_email, target_type${hasMetadata ? ', metadata' : ''} FROM notifications WHERE target_user_email IN (${placeholders}) ALLOW FILTERING`;
         
         const result = await client.execute(query, queryParams, { prepare: true });
         const allNotifications = result.rows;
@@ -125,6 +136,7 @@ exports.getNotifications = async (req, res) => {
             created_at: notification.created_at || new Date(),
             target_user_email: notification.target_user_email,
             target_type: notification.target_type,
+            metadata: parseMetadata(notification.metadata),
             is_read: readNotificationIds.has(notification.id.toString())
         }));
 
@@ -165,8 +177,33 @@ exports.getUnreadCount = async (req, res) => {
             queryParams.push('ALL_STUDENTS');
         }
 
-        // Use COUNT(*) on the server so the client doesn't need to pull rows
         const placeholders = queryParams.map(() => '?').join(', ');
+
+        // The student navbar counts teacher-message/broadcast notifications on its
+        // own, so it asks for the rest only.
+        const excludedTypes = parseExcludedTypes(req.query.exclude_types);
+        if (excludedTypes.size > 0) {
+            await ensureReadStatusTable();
+            const [rowsResult, readResult] = await Promise.all([
+                client.execute(
+                    `SELECT id, target_type FROM notifications WHERE target_user_email IN (${placeholders}) ALLOW FILTERING`,
+                    queryParams,
+                    { prepare: true }
+                ),
+                client.execute(
+                    'SELECT notification_id FROM notification_read_status WHERE user_id = ? ALLOW FILTERING',
+                    [userEmail],
+                    { prepare: true }
+                )
+            ]);
+            const readIds = new Set(readResult.rows.map((row) => row.notification_id.toString()));
+            const count = rowsResult.rows.filter(
+                (row) => !excludedTypes.has(row.target_type) && !readIds.has(row.id.toString())
+            ).length;
+            return res.json({ count });
+        }
+
+        // Use COUNT(*) on the server so the client doesn't need to pull rows
         const notificationsQuery = `SELECT COUNT(*) as count FROM notifications WHERE target_user_email IN (${placeholders}) ALLOW FILTERING`;
 
         const notificationsResult = await client.execute(

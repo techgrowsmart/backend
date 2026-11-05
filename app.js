@@ -11,6 +11,7 @@ const fs = require("fs");
 const verifyToken = require("./utils/verifyToken")
 const { encrypt, decrypt } = require("./utils/encryption");
 const { syncProfileImageToUsers } = require("./utils/syncProfileImage");
+const { parseProfileTags } = require("./utils/profileTags");
 const connectMongoDB = require('./config/mongoDB');
 const app = express();
 const axios = require('axios');
@@ -287,6 +288,10 @@ app.use("/api", teacherReviewsRoutes);
 const landingReviewsRoutes = require("./routes/landing-reviews");
 app.use("/api", landingReviewsRoutes);
 
+// Landing site visitor analytics (heartbeat + admin stats)
+const siteAnalyticsRoutes = require("./routes/site-analytics");
+app.use("/api", siteAnalyticsRoutes);
+
 const enrollmentDataRoutes = require("./routes/enrollment-data");
 app.use("/api", enrollmentDataRoutes);
 
@@ -316,6 +321,7 @@ app.use('/api', deleteAccountRequestRoutes);
 
 // Cassandra client is now initialized in config/db.js
 const client = require('./config/db');
+const { normalizeDiscount, tuitionLabel } = require('./utils/tuitionDiscount');
 
 // Initialize booking table on server startup (non-blocking)
 setTimeout(() => {
@@ -408,6 +414,20 @@ const createStudentTable=async()=>{
     console.log("✅ Student table created successfully");
   }catch (err){
     console.error("❌ Error creating Student table:", err.message);
+  }
+
+  // Optional student profile fields: "intrested" tags and city/town (linked to state)
+  for (const column of ["intrested", "city", "town"]) {
+    try {
+      await client.execute(`ALTER TABLE student ADD ${column} TEXT;`);
+      console.log(`✅ Added ${column} column to student table`);
+    } catch (err) {
+      if (err.message.includes('already') || err.message.includes('existing') || err.message.includes('conflicts')) {
+        console.log(`✅ ${column} column already exists in student table`);
+      } else {
+        console.error(`❌ Error adding ${column} to student table:`, err.message);
+      }
+    }
   }
 }
 
@@ -557,6 +577,29 @@ const createTeachersTable1 = async () => {
     console.log("✅ teachers table created successfully.");
   } catch (error) {
     console.error("❌ Error creating teachers table:", error.message);
+  }
+
+  // Optional featured link (YouTube video/channel or website) shown on the teacher profile
+  try {
+    await client.execute(`ALTER TABLE teachers1 ADD profilelink TEXT;`);
+    console.log("✅ Added profilelink column to teachers1 table");
+  } catch (err) {
+    if (err.message.includes('already') || err.message.includes('existing') || err.message.includes('conflicts')) {
+      console.log("✅ profilelink column already exists in teachers1 table");
+    } else {
+      console.error("❌ Error adding profilelink to teachers1 table:", err.message);
+    }
+  }
+  // Optional "expertised" tags shown on the teacher profile
+  try {
+    await client.execute(`ALTER TABLE teachers1 ADD expertised TEXT;`);
+    console.log("✅ Added expertised column to teachers1 table");
+  } catch (err) {
+    if (err.message.includes('already') || err.message.includes('existing') || err.message.includes('conflicts')) {
+      console.log("✅ expertised column already exists in teachers1 table");
+    } else {
+      console.error("❌ Error adding expertised to teachers1 table:", err.message);
+    }
   }
 };
 setTimeout(() => createTeachersTable1().catch(err => console.error('❌ Teachers table1 creation failed:', err.message)), 17000);
@@ -970,11 +1013,44 @@ app.post("/api/teacherss",  upload.single("profileimage"), async (req, res) => {
     workExperience,
     university,
     pastUniversity,
+    expertised,
+    profileLink,
+    profileLinks,
   } = req.body;
 console.log("Cate",req.body)
   if (!fullName || !email || !category) {
     return res.status(400).json({ error: "Full name, email, and category are required" });
   }
+
+  // Optional featured links (up to 3): only http(s) URLs, so nothing like "javascript:" reaches students.
+  // Stored in the single profilelink column: one link as a plain URL, several as a JSON array string.
+  const MAX_PROFILE_LINKS = 3;
+  const linksSent = profileLinks !== undefined || profileLink !== undefined;
+  let rawLinks = [];
+  if (Array.isArray(profileLinks)) rawLinks = profileLinks;
+  else if (typeof profileLink === "string" && profileLink.trim()) {
+    const t = profileLink.trim();
+    if (t.startsWith("[")) {
+      try { const p = JSON.parse(t); rawLinks = Array.isArray(p) ? p : [t]; } catch { rawLinks = [t]; }
+    } else rawLinks = [t];
+  }
+  rawLinks = rawLinks.filter((l) => typeof l === "string" && l.trim());
+  if (rawLinks.length > MAX_PROFILE_LINKS) {
+    return res.status(400).json({ error: `You can add at most ${MAX_PROFILE_LINKS} featured links` });
+  }
+  const safeLinks = [];
+  for (const l of rawLinks) {
+    const raw = l.trim();
+    const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`;
+    try {
+      const parsed = new URL(candidate);
+      if (!["http:", "https:"].includes(parsed.protocol) || !parsed.hostname.includes(".") || candidate.length > 500) throw new Error("invalid");
+      safeLinks.push(parsed.toString());
+    } catch {
+      return res.status(400).json({ error: "Featured links must be valid http(s) URLs" });
+    }
+  }
+  const safeProfileLink = safeLinks.length === 0 ? "" : safeLinks.length === 1 ? safeLinks[0] : JSON.stringify(safeLinks);
 
   if (!Array.isArray(qualifications) || qualifications.length === 0) {
     return res.status(400).json({ error: "At least one qualification is required" });
@@ -984,8 +1060,16 @@ console.log("Cate",req.body)
     return res.status(400).json({ error: "At least one teaching mode must be selected" });
   }
 
+  const tuitionDiscounts = [];
+  for (const tuition of Array.isArray(tuitions) ? tuitions : []) {
+    const result = normalizeDiscount(tuition, tuitionLabel(tuition));
+    if (result.error) return res.status(400).json({ error: result.error });
+    tuitionDiscounts.push(result.fields);
+  }
+
   try {
-    const tuitionsWithIds = tuitions.map(tuition => {
+    const tuitionsWithIds = tuitions.map((rawTuition, idx) => {
+      const tuition = { ...rawTuition, ...tuitionDiscounts[idx] };
       if (category === "Subject teacher") {
         // For Universities board, use university+year ID instead of classId
         if (tuition.board === 'Universities') {
@@ -1041,6 +1125,26 @@ console.log("Cate",req.body)
     ];
 
     await client.execute(insertTeacherQuery, teacherParams, { prepare: true });
+
+    // Optional expertise tags: only touched when the client sent them, so other
+    // screens that save through this endpoint don't wipe them
+    if (expertised !== undefined) {
+      await client.execute(
+        "UPDATE teachers1 SET expertised = ? WHERE email = ? AND name = ?",
+        [JSON.stringify(parseProfileTags(expertised)), email, fullName],
+        { prepare: true }
+      );
+    }
+
+    // Only touch the link when the client sent it, so other screens that save
+    // through this endpoint (e.g. CreateClass) don't wipe an existing link
+    if (linksSent) {
+      await client.execute(
+        "UPDATE teachers1 SET profilelink = ? WHERE email = ? AND name = ?",
+        [safeProfileLink, email, fullName],
+        { prepare: true }
+      );
+    }
 
 
     const tuitionsByClass = {};

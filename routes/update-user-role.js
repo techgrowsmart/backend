@@ -6,6 +6,7 @@ const multer = require("multer")
 const { s3 } = require("./../config/s3")
 const verifyToken = require('./../utils/verifyToken')
 const { syncProfileImageToUsers } = require('../utils/syncProfileImage');
+const { parseProfileTags } = require('../utils/profileTags');
 
 const upload = multer({
     storage: multerS3({
@@ -41,6 +42,9 @@ router.post(
                 stateName,
                 pincode,
                 country,
+                intrested,
+                city,
+                town,
 
             } = req.body;
             console.log(2)
@@ -99,6 +103,21 @@ router.post(
             ];
 
             await client.execute(studentQuery, params, { prepare: true });
+            if (intrested !== undefined) {
+                await client.execute(
+                    "UPDATE student SET intrested = ? WHERE email = ?",
+                    [JSON.stringify(parseProfileTags(intrested)), email],
+                    { prepare: true }
+                );
+            }
+            // City/town are optional and only updated when the client sends them
+            if (city !== undefined || town !== undefined) {
+                await client.execute(
+                    "UPDATE student SET city = ?, town = ? WHERE email = ?",
+                    [String(city || "").trim().slice(0, 100), String(town || "").trim().slice(0, 100), email],
+                    { prepare: true }
+                );
+            }
             await syncProfileImageToUsers(email, profileImageUrl);
             console.log("res",res.json)
             return res.status(200).json({
@@ -135,6 +154,9 @@ router.post(
                 pincode,
                 country,
                 profileimage,
+                intrested,
+                city,
+                town,
 
             } = req.body;
             console.log(2)
@@ -181,6 +203,21 @@ router.post(
             ];
 
             await client.execute(studentQuery, params, { prepare: true });
+            if (intrested !== undefined) {
+                await client.execute(
+                    "UPDATE student SET intrested = ? WHERE email = ?",
+                    [JSON.stringify(parseProfileTags(intrested)), email],
+                    { prepare: true }
+                );
+            }
+            // City/town are optional and only updated when the client sends them
+            if (city !== undefined || town !== undefined) {
+                await client.execute(
+                    "UPDATE student SET city = ?, town = ? WHERE email = ?",
+                    [String(city || "").trim().slice(0, 100), String(town || "").trim().slice(0, 100), email],
+                    { prepare: true }
+                );
+            }
             await syncProfileImageToUsers(email, profileimage);
             console.log("res",res.json)
             return res.status(200).json({

@@ -231,7 +231,7 @@ router.post("/admin-login", async (req, res) => {
       email: user.email,
       role: user.role,
       name: user.name
-    }, process.env.JWT_SECRET_KEY, { expiresIn: '7d' });
+    }, process.env.JWT_SECRET_KEY, { expiresIn: '30d' });
 
     res.json({
       success: true,
@@ -251,6 +251,41 @@ router.post("/admin-login", async (req, res) => {
       message: "Failed to login",
       error: error.message
     });
+  }
+});
+
+// GET /api/admin/verify - Confirms the dashboard's saved admin token is still valid.
+// The dashboard calls this on page load to keep the admin signed in across refreshes.
+router.get("/verify", verifyToken, checkAdminRole, async (req, res) => {
+  try {
+    const { email } = req.user;
+    const result = await client.execute(
+      `SELECT email, name, role, status FROM dashboard_users WHERE email = ? ALLOW FILTERING`,
+      [email],
+      { prepare: true }
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(401).json({ success: false, message: "Unauthorized: account no longer exists" });
+    }
+
+    const user = result.rows[0];
+    const role = user.role;
+    if (role !== "admin" && role !== "superadmin" && role !== "moderator") {
+      return res.status(401).json({ success: false, message: "Unauthorized: admin access removed" });
+    }
+    if (String(user.status || "").toLowerCase() !== "active") {
+      return res.status(401).json({ success: false, message: "Unauthorized: account on hold" });
+    }
+
+    res.json({
+      success: true,
+      user: { email: user.email, name: user.name, role }
+    });
+  } catch (error) {
+    // Database trouble is not the admin's fault; the dashboard keeps them signed in.
+    console.error("❌ Error verifying admin token:", error);
+    res.status(500).json({ success: false, message: "Could not verify session right now" });
   }
 });
 

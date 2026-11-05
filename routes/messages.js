@@ -5,6 +5,7 @@ const verifyToken = require("./../utils/verifyToken")
 const { v1: uuidv1 } = require('uuid');
 const axios = require("axios");
 const client = require("../config/db");
+const { notifyChatMessage, notifyBroadcast } = require("../utils/chatNotifications");
 const { getBlockState } = require("../services/blockService");
 
 const sendExpoPushNotification = async (to, title, body) => {
@@ -269,6 +270,17 @@ router.post("/send", verifyToken, async (req, res) => {
         console.warn('⚠️ WebSocket emit failed:', socketError.message);
     }
 
+    // Bell notification for the recipient (teacher <-> student chats)
+    notifyChatMessage({
+        senderEmail: sender,
+        recipientEmail: recipient,
+        senderName,
+        subject,
+        className: class_name,
+        boardOrUniversity,
+        contactTitle
+    });
+
     res.status(200).json({
         message: "Message sent successfully",
         messageId,
@@ -366,6 +378,14 @@ router.post("/broadcast", verifyToken, async (req, res) => {
         );
 
         console.log(`📢 Teacher ${userEmail} broadcast to ${subject}:${className} - ${actualStudentCount} students`);
+
+        notifyBroadcast({
+            teacherEmail: userEmail,
+            teacherName: userName,
+            subject,
+            className,
+            studentEmails: subscribedStudents
+        });
 
         return res.status(200).json({
             success: true,

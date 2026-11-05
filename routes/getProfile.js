@@ -1,4 +1,5 @@
 const express = require("express");
+const { parseProfileTags } = require("../utils/profileTags");
 const cassandraClient = require("../config/db");
 const verifyToken = require("../utils/verifyToken");
 const multer = require("multer");
@@ -135,7 +136,7 @@ router.post("/teacherProfile", verifyToken, async (req, res) => {
         const teacherQuery = `
             SELECT email, name, profilepic, introduction, qualifications,
                 category, tuitions, teachingmode, workexperience, university,
-                pastuniversity, isspotlight, spotlight_type, subscription_expiry
+                pastuniversity, isspotlight, spotlight_type, subscription_expiry, profilelink, expertised
             FROM teachers1
             WHERE email = ?
         `;
@@ -163,6 +164,9 @@ router.post("/teacherProfile", verifyToken, async (req, res) => {
             heighest_degree: "", // ✅ ADD THIS FIELD
             university: "",
             pastUniversity: "", // ✅ ADD THIS FIELD
+            expertised: [],
+            profileLink: "",
+            profileLinks: [],
             location: "", // ✅ ADD THIS FIELD
             isSpotlight: false, // ✅ ADD THIS FIELD
             spotlightType: "",
@@ -223,6 +227,16 @@ router.post("/teacherProfile", verifyToken, async (req, res) => {
                 heighest_degree: "", // ✅ INITIALIZE EMPTY
                 university: teacher.university || "", // ✅ ADD THIS LINE
                 pastUniversity: teacher.pastuniversity || "", // ✅ ADD THIS LINE
+                expertised: parseProfileTags(teacher.expertised),
+                profileLink: teacher.profilelink || "",
+                profileLinks: (() => {
+                    const raw = (teacher.profilelink || "").trim();
+                    if (!raw) return [];
+                    if (raw.startsWith("[")) {
+                        try { const p = JSON.parse(raw); if (Array.isArray(p)) return p.filter((l) => typeof l === "string" && l).slice(0, 3); } catch {}
+                    }
+                    return [raw];
+                })(),
                 location: "", // ✅ INITIALIZE EMPTY
                 isspotlight: teacher.isspotlight || false, // ✅ ADD THIS LINE
                 spotlightType: teacher.spotlight_type || "",
@@ -297,6 +311,9 @@ router.post("/studentProfile", verifyToken, async (req, res) => {
                 pincode: user.pincode,
                 instituteName: user.school_name,
                 stateName: user.state,
+                intrested: parseProfileTags(user.intrested),
+                city: user.city || "",
+                town: user.town || "",
             });
         }
 
@@ -326,6 +343,9 @@ router.post("/studentProfile", verifyToken, async (req, res) => {
             pincode: "",
             instituteName: "",
             stateName: "",
+            intrested: [],
+            city: "",
+            town: "",
         });
     } catch (error) {
         console.error("Error fetching user profile:", error);

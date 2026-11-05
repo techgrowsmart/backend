@@ -7,6 +7,7 @@ const { getIO, getConnectedUsers, connectedUsers } = require('../socket');
 const client = require('../config/db');
 const { v1: uuidv1 } = require('uuid');
 const { getBlockState } = require('./blockService');
+const { notifyChatMessage, notifyBroadcast } = require('../utils/chatNotifications');
 
 // In-memory stores for active chats and broadcast groups
 const activeChats = new Map(); // chatId -> { participants: [], messages: [] }
@@ -246,6 +247,17 @@ function initChatSocket(socket, email, role) {
 
       // Send to sender immediately
       socket.emit('message_sent', messagePayload);
+
+      // Bell notification for the recipient (teacher <-> student chats)
+      notifyChatMessage({
+        senderEmail: email,
+        recipientEmail,
+        senderName,
+        subject,
+        className: class_name,
+        boardOrUniversity,
+        contactTitle
+      });
 
       const emitTime = process.hrtime.bigint();
       const emitDurationNs = trackMessageDelivery(startTime, messageId, email, recipientEmail);
@@ -555,6 +567,17 @@ function initChatSocket(socket, email, role) {
       
       // Also emit to the broadcast room for students currently viewing
       io.to(`broadcast:${groupId}`).emit('new_broadcast', broadcastPayload);
+
+      // Bell notification for each subscribed student
+      notifyBroadcast({
+        teacherEmail: email,
+        teacherName: socket.userName,
+        subject: groupInfo.subject || subject,
+        className: groupInfo.className || classOrYear,
+        boardOrUniversity: boardOrUniversity || groupInfo.board || '',
+        groupId,
+        studentEmails: students.map(s => s.email)
+      });
 
       // Confirm to teacher
       socket.emit('broadcast_sent', {

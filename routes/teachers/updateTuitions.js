@@ -4,6 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const client = require("../../config/db");
 const verifyToken = require("../../utils/verifyToken");
+const { normalizeDiscount, tuitionLabel } = require("../../utils/tuitionDiscount");
 
 const classBoardData = JSON.parse(fs.readFileSync(path.join(__dirname, "../../utils/allBoards.json"), "utf8"));
 
@@ -76,8 +77,18 @@ router.post("/update-tuitions", verifyToken, async (req, res) => {
             });
         }
  
+        // Validate per-subject discounts up front so a bad entry rejects the whole save
+        const discounts = [];
+        for (const t of tuitions) {
+            const result = normalizeDiscount(t, tuitionLabel(t));
+            if (result.error) {
+                return res.status(400).json({ success: false, message: result.error });
+            }
+            discounts.push(result.fields);
+        }
+
         // Format tuitions array and assign classId / skillId per row
-        const formattedTuitions = tuitions.map(t => {
+        const formattedTuitions = tuitions.map((t, idx) => {
             let teachingMode = t.teachingMode || ['Online'];
             if (Array.isArray(teachingMode)) teachingMode = teachingMode.join(', ');
 
@@ -110,15 +121,21 @@ router.post("/update-tuitions", verifyToken, async (req, res) => {
                 charge: t.charge || '',
                 day: t.day || '',
                 teachingMode,
+                ...discounts[idx],
                 ...idField,
                 type: t.skill ? 'skill' : 'subject'
             };
         });
  
+        // teachers1 is keyed by (email, name) and UPDATE upserts, so write to the stored row's name.
+        // Using the client's name blindly would create a second row the profile never reads.
+        const existingRow = await client.execute(`SELECT name FROM teachers1 WHERE email = ? LIMIT 1`, [email], { prepare: true });
+        const storedName = existingRow.rows.length > 0 && existingRow.rows[0].name ? existingRow.rows[0].name : name;
+
         // Update the tuitions column in teachers1 table
         await client.execute(
             `UPDATE teachers1 SET tuitions = ? WHERE email = ? AND name = ?`,
-            [JSON.stringify(formattedTuitions), email, name],
+            [JSON.stringify(formattedTuitions), email, storedName],
             { prepare: true }
         );
 
@@ -152,14 +169,15 @@ router.post("/update-tuitions", verifyToken, async (req, res) => {
         for (const key of newKeys) {
             await client.execute(
                 `INSERT INTO teacher_info (id, email, name, tutions, profilePic, introduction) VALUES (?, ?, ?, ?, ?, ?)`,
-                [key, email, name, JSON.stringify(tuitionsByKey[key]), profilepic, introduction],
+                [key, email, storedName, JSON.stringify(tuitionsByKey[key]), profilepic, introduction],
                 { prepare: true }
             );
             console.log(`✅ Synced teacher_info group for email: ${email}, id: ${key}`);
         }
         res.status(200).json({
             success: true,
-            message: "Tuitions updated successfully and synced to teacher_info"
+            message: "Tuitions updated successfully and synced to teacher_info",
+            tuitions: formattedTuitions
         });
  
     } catch (error) {
