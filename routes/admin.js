@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const client = require("../config/db");
 const verifyToken = require("../utils/verifyToken");
+const { getUserAnalytics } = require("../services/userAnalytics");
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
@@ -407,98 +408,14 @@ router.get("/dashboard-data", verifyToken, async (req, res) => {
 });
 
 // GET /api/admin/user-analytics - Students & teachers with their state for dashboard charts
-// Role comes from `users.role`, falling back to profile tables when it is missing.
-// Students get state from `student.state`, teachers from `tutors.state` (teachers1 has no state column).
-// Result is cached in memory to avoid repeated full-table scans; pass ?refresh=1 to bypass.
-const USER_ANALYTICS_TTL_MS = 5 * 60 * 1000;
-let userAnalyticsCache = { data: null, expiresAt: 0, pending: null };
-
-const buildUserAnalytics = async () => {
-    const normEmail = (e) => (e || "").trim().toLowerCase();
-    const normState = (s) => (s && s.trim() ? s.trim() : null);
-    const normRole = (r) => {
-        const v = (r || "").trim().toLowerCase();
-        if (v === "student") return "student";
-        if (v === "teacher" || v === "tutor") return "teacher";
-        return null;
-    };
-
-    const fetchAll = async (query) => {
-        const rows = [];
-        let pageState;
-        do {
-            const result = await client.execute(query, [], { prepare: true, fetchSize: 1000, pageState });
-            rows.push(...result.rows);
-            pageState = result.pageState;
-        } while (pageState);
-        return rows;
-    };
-
-    const [userRows, studentRows, tutorRows, teacherRows] = await Promise.all([
-        fetchAll("SELECT email, role, created_at FROM users"),
-        fetchAll("SELECT email, state FROM student"),
-        fetchAll("SELECT email, state FROM tutors"),
-        fetchAll("SELECT email FROM teachers1"),
-    ]);
-
-    const studentState = new Map();
-    studentRows.forEach(r => studentState.set(normEmail(r.email), normState(r.state)));
-    const tutorState = new Map();
-    tutorRows.forEach(r => {
-        const email = normEmail(r.email);
-        const st = normState(r.state);
-        if (st || !tutorState.has(email)) tutorState.set(email, st);
-    });
-    const teacherProfiles = new Set(teacherRows.map(r => normEmail(r.email)));
-
-    const users = [];
-    const counts = { student: 0, teacher: 0 };
-    userRows.forEach(row => {
-        const email = normEmail(row.email);
-        let role = normRole(row.role);
-        if (!role && !row.role) {
-            // Role not saved on the users row - infer it from the profile tables
-            if (studentState.has(email)) role = "student";
-            else if (teacherProfiles.has(email) || tutorState.has(email)) role = "teacher";
-        }
-        if (!role) return; // admins and incomplete signups are not part of the analytics
-
-        counts[role] += 1;
-        users.push({
-            role,
-            created_at: row.created_at ? row.created_at.toISOString() : null,
-            state: (role === "student" ? studentState.get(email) : tutorState.get(email)) || null,
-        });
-    });
-
-    return {
-        users,
-        totals: { users: users.length, students: counts.student, teachers: counts.teacher },
-        generated_at: new Date().toISOString(),
-    };
-};
-
+// Built and cached by services/userAnalytics.js; pass ?refresh=1 to bypass the cache.
 router.get("/user-analytics", verifyToken, checkAdminRole, async (req, res) => {
     try {
-        const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
-        const now = Date.now();
-
-        if (forceRefresh || !userAnalyticsCache.data || now >= userAnalyticsCache.expiresAt) {
-            // Share one in-flight build between concurrent requests
-            if (!userAnalyticsCache.pending) {
-                userAnalyticsCache.pending = buildUserAnalytics()
-                    .then(data => {
-                        userAnalyticsCache.data = data;
-                        userAnalyticsCache.expiresAt = Date.now() + USER_ANALYTICS_TTL_MS;
-                        return data;
-                    })
-                    .finally(() => { userAnalyticsCache.pending = null; });
-            }
-            await userAnalyticsCache.pending;
-        }
+        const refresh = req.query.refresh === "1" || req.query.refresh === "true";
+        const data = await getUserAnalytics({ refresh });
 
         res.set("Cache-Control", "private, max-age=60");
-        res.json({ success: true, data: userAnalyticsCache.data });
+        res.json({ success: true, data });
     } catch (error) {
         console.error("❌ Error fetching user analytics:", error);
         res.status(500).json({

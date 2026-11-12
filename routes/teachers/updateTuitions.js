@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const client = require("../../config/db");
 const verifyToken = require("../../utils/verifyToken");
-const { normalizeDiscount, tuitionLabel } = require("../../utils/tuitionDiscount");
+const { normalizeDiscount, normalizeChargeType, tuitionLabel } = require("../../utils/tuitionDiscount");
 
 const classBoardData = JSON.parse(fs.readFileSync(path.join(__dirname, "../../utils/allBoards.json"), "utf8"));
 
@@ -119,6 +119,7 @@ router.post("/update-tuitions", verifyToken, async (req, res) => {
                 timeFrom: t.timeFrom || '',
                 timeTo: t.timeTo || '',
                 charge: t.charge || '',
+                chargeType: normalizeChargeType(t.chargeType),
                 day: t.day || '',
                 teachingMode,
                 ...discounts[idx],

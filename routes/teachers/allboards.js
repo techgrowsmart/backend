@@ -21,6 +21,7 @@ const extractTuitions = (rows) => {
                     classId: t.classId,
                     subject: t.subject,
                     charge: t.charge || "",
+                    chargeType: t.chargeType || "month",
                     discountType: t.discountType || "",
                     discountValue: t.discountValue || "",
                     discountedCharge: t.discountedCharge || "",
@@ -43,6 +44,7 @@ const extractTuitions = (rows) => {
                     yearId: t.yearId,
                     subject: t.subject,
                     charge: t.charge || "",
+                    chargeType: t.chargeType || "month",
                     discountType: t.discountType || "",
                     discountValue: t.discountValue || "",
                     discountedCharge: t.discountedCharge || "",
@@ -63,6 +65,7 @@ const extractTuitions = (rows) => {
 
                     skill: t.skill,
                     charge: t.charge || "",
+                    chargeType: t.chargeType || "month",
                     discountType: t.discountType || "",
                     discountValue: t.discountValue || "",
                     discountedCharge: t.discountedCharge || "",

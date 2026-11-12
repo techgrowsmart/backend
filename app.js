@@ -114,6 +114,11 @@ app.use(bodyParser.json({ limit: "50mb" }));
 app.use(bodyParser.urlencoded({ limit: "50mb", extended: true }));
 // app.use(require('./requestLoggerTestGen.js')); // Test file - not in production
 
+// Organisation registration & advertising portal (see organisation/index.js).
+// Mounted before the other /api routes so their middleware never handles /api/org.
+const { createOrganisationPortal } = require('./organisation');
+app.use('/api/org', createOrganisationPortal({ basePath: '/api/org' }));
+
 // Static file serving with CORS headers for cross-origin image loading
 app.use("/uploads", (req, res, next) => {
   // Add CORS headers for static files
@@ -321,7 +326,7 @@ app.use('/api', deleteAccountRequestRoutes);
 
 // Cassandra client is now initialized in config/db.js
 const client = require('./config/db');
-const { normalizeDiscount, tuitionLabel } = require('./utils/tuitionDiscount');
+const { normalizeDiscount, normalizeChargeType, tuitionLabel } = require('./utils/tuitionDiscount');
 
 // Initialize booking table on server startup (non-blocking)
 setTimeout(() => {
@@ -1069,7 +1074,7 @@ console.log("Cate",req.body)
 
   try {
     const tuitionsWithIds = tuitions.map((rawTuition, idx) => {
-      const tuition = { ...rawTuition, ...tuitionDiscounts[idx] };
+      const tuition = { ...rawTuition, chargeType: normalizeChargeType(rawTuition.chargeType), ...tuitionDiscounts[idx] };
       if (category === "Subject teacher") {
         // For Universities board, use university+year ID instead of classId
         if (tuition.board === 'Universities') {

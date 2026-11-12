@@ -2,9 +2,19 @@
 // A tuition may carry an optional discount:
 //   discountType:  'percent' | 'flat'
 //   discountValue: number as string (percent: 1-100, flat: rupees, must not exceed charge)
-// The discounted monthly price is stored as discountedCharge so readers don't need to recompute.
+// The discounted price is stored as discountedCharge so readers don't need to recompute.
+//
+// A tuition also carries chargeType, the billing unit that charge (and discountedCharge) is quoted in:
+//   'month' (per month) | 'class' (per class/session) | 'hour' (per hour)
+// Tuitions saved before this field existed were always monthly, so a missing/unknown value means 'month'.
 
 const DISCOUNT_TYPES = ['percent', 'flat'];
+const CHARGE_TYPES = ['month', 'class', 'hour'];
+
+const normalizeChargeType = (v) => {
+    const type = String(v || '').trim().toLowerCase();
+    return CHARGE_TYPES.includes(type) ? type : 'month';
+};
 
 const parseAmount = (v) => {
     if (v === undefined || v === null) return NaN;
@@ -51,4 +61,4 @@ const normalizeDiscount = (t, label = 'tuition') => {
 
 const tuitionLabel = (t) => t.skill || [t.subject, t.class || t.university].filter(Boolean).join(' - ') || 'tuition';
 
-module.exports = { normalizeDiscount, tuitionLabel, DISCOUNT_TYPES };
+module.exports = { normalizeDiscount, normalizeChargeType, tuitionLabel, DISCOUNT_TYPES, CHARGE_TYPES };

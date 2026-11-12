@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const verifyToken = require('../utils/verifyToken');
 const client = require('../config/db');
+const { getUserAnalytics } = require('../services/userAnalytics');
 
 // GET /api/teacher/enrolled-students - Get all students enrolled with this teacher
 router.get('/enrolled-students', verifyToken, async (req, res) => {
@@ -133,6 +134,24 @@ router.get('/enrolled-students', verifyToken, async (req, res) => {
       message: 'Failed to fetch enrolled students',
       error: error.message
     });
+  }
+});
+
+// GET /api/teacher/student-enrollments - Platform-wide student signups for the
+// tutor dashboard's Enrollment Growth chart. Uses the same data as the admin
+// Executive Overview, but returns only signup date + state (no names or emails).
+router.get('/student-enrollments', verifyToken, async (req, res) => {
+  try {
+    const data = await getUserAnalytics();
+    const students = data.users
+      .filter(u => u.role === 'student')
+      .map(u => ({ created_at: u.created_at, state: u.state }));
+
+    res.set('Cache-Control', 'private, max-age=60');
+    res.json({ success: true, data: { students, total: students.length, generated_at: data.generated_at } });
+  } catch (error) {
+    console.error('❌ Error fetching student enrollments:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch student enrollments' });
   }
 });
 
