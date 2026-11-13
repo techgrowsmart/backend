@@ -13,7 +13,7 @@ RUN apk add --no-cache \
 WORKDIR /app
 
 # Create necessary directories
-RUN mkdir -p uploads logs certs
+RUN mkdir -p uploads logs certs data/organisation
 
 # Copy package files
 COPY package*.json ./
@@ -33,7 +33,7 @@ RUN addgroup -g 1001 -S nodejs && \
     adduser -S nodejs -u 1001
 
 # Set permissions
-RUN chown -R nodejs:nodejs /app/uploads /app/logs
+RUN chown -R nodejs:nodejs /app/uploads /app/logs /app/data
 
 # Switch to non-root user
 USER nodejs

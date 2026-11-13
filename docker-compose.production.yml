@@ -16,6 +16,7 @@ services:
       - LOCAL_REDIS_URL=redis://redis:6379
       - REDIS_URL=redis://redis:6379
       - BASE_URL=https://growsmartserver.gogrowsmart.com
+      - ORG_PORTAL_DATA_DIR=/app/data/organisation
     env_file:
       - .env.production
     volumes:
@@ -24,6 +25,7 @@ services:
       - ./logs:/app/logs:rw
       - ./secure-connect-gogrowsmart.zip:/app/secure-connect-gogrowsmart.zip:ro
       - ./config:/app/config:ro
+      - org_data:/app/data/organisation
     depends_on:
       redis:
         condition: service_healthy
@@ -58,6 +60,7 @@ services:
 
 volumes:
   redis_data:
+  org_data:
 
 networks:
   app-network:
