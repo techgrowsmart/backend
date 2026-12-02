@@ -1,21 +1,42 @@
-const { existsSync, readFileSync, writeFileSync, renameSync } = require('fs');
-const path = require('path');
+// Organisation-owner accounts and login sessions, stored in Cassandra (AstraDB)
+// with a local JSON fallback. These are separate from the main GrowSmart
+// student/teacher accounts.
 
-// Organisation-owner accounts and login sessions, stored in <data folder>/accounts.json.
-// These are separate from the main GrowSmart student/teacher accounts.
-function createAccountStore(directory, demoUser) {
-  const file = path.join(directory, 'accounts.json');
-  const saved = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
-  const users = saved?.users || [demoUser];
-  let sessions = saved?.sessions || [];
-  let nextUserId = Math.max(1, ...users.map(u => u.id)) + 1;
-  let nextSessionId = Math.max(0, ...sessions.map(s => s.id)) + 1;
+const normaliseEmail = email => (typeof email === 'string' ? email.trim().toLowerCase() : '');
+const normalisePhone = phone => (typeof phone === 'string' ? phone.replace(/\D/g, '') : '');
 
-  function save() {
-    sessions = sessions.filter(s => new Date(s.expires_at) > new Date());
-    writeFileSync(file + '.tmp', JSON.stringify({ users, sessions }, null, 2));
-    renameSync(file + '.tmp', file);
+function createAccountStore(store, demoUser) {
+  const { accounts: acc, sessions: ses } = store;
+  // Names of users seen so far, for the synchronous displayName() helper.
+  const names = new Map();
+  let sessionList = [];
+  let loadPromise = null;
+
+  const remember = user => {
+    if (user) names.set(Number(user.id), user.name);
+    return user || null;
+  };
+
+  async function doLoad() {
+    const dbUsers = await acc.findAll();
+    dbUsers.forEach(remember);
+    // Seed the demo organisation owner into an empty account table.
+    if (!dbUsers.length && demoUser) {
+      remember(await acc.create({ ...demoUser, email: normaliseEmail(demoUser.email) }));
+    }
+    try {
+      sessionList = ses._findAll ? await ses._findAll() : [];
+    } catch {
+      sessionList = [];
+    }
   }
+
+  // Load once; if loading fails (e.g. database briefly down) retry on the next call.
+  function load() {
+    if (!loadPromise) loadPromise = doLoad().catch(err => { loadPromise = null; throw err; });
+    return loadPromise;
+  }
+
   const profile = user => {
     if (!user) return null;
     const { password_hash, ...rest } = user;
@@ -23,28 +44,67 @@ function createAccountStore(directory, demoUser) {
   };
 
   return {
-    findByEmail: email => users.find(u => u.email === email) || null,
-    findByPhone: phone => users.find(u => u.phone === phone) || null,
-    findById: id => users.find(u => u.id === Number(id)) || null,
+    load,
+    normaliseEmail,
+    normalisePhone,
+    // Lookups always go to the store so accounts created by another server
+    // instance are found immediately.
+    async findByEmail(email) {
+      await load();
+      const e = normaliseEmail(email);
+      if (!e) return null;
+      return remember(await acc.findByEmail(e));
+    },
+    async findByPhone(phone) {
+      await load();
+      const p = normalisePhone(phone);
+      if (!p) return null;
+      return remember(await acc.findByPhone(p));
+    },
+    async findById(id) {
+      await load();
+      return remember(await acc.findById(id));
+    },
     profile,
-    createUser({ name, email, phone, password_hash, role }) {
-      const now = new Date();
-      const user = { id: nextUserId++, name, email, phone, password_hash, role, email_verified_at: null, phone_verified_at: null, created_at: now, updated_at: now };
-      users.push(user);
-      save();
-      return user;
+    async createUser({ name, email, phone, password_hash, role }) {
+      await load();
+      const user = await acc.create({
+        name: name.trim(),
+        email: normaliseEmail(email),
+        phone: normalisePhone(phone),
+        password_hash,
+        role,
+      });
+      return remember(user);
     },
-    createSession(userId, token, expiresAt) {
-      sessions.push({ id: nextSessionId++, user_id: userId, token, expires_at: expiresAt, created_at: new Date() });
-      save();
+    async createSession(userId, token, expiresAt) {
+      await load();
+      await ses.create(userId, token, expiresAt);
+      sessionList.push({ user_id: Number(userId), token, expires_at: expiresAt, created_at: new Date() });
     },
-    findSession: token => sessions.find(s => s.token === token && new Date(s.expires_at) > new Date()) || null,
-    deleteSession(token) {
-      sessions = sessions.filter(s => s.token !== token);
-      save();
+    async findSession(token) {
+      await load();
+      const s = sessionList.find(s => s.token === token && new Date(s.expires_at) > new Date());
+      if (s) return s;
+      // Check the store directly in case another instance created it.
+      const dbSession = await ses.findValid(token);
+      if (dbSession) { sessionList.push(dbSession); return dbSession; }
+      return null;
     },
-    displayName: id => users.find(u => u.id === id)?.name || 'Organisation owner',
+    async deleteSession(token) {
+      await load();
+      sessionList = sessionList.filter(s => s.token !== token);
+      await ses.delete(token);
+    },
+    async cleanupSessions() {
+      await load();
+      sessionList = sessionList.filter(s => new Date(s.expires_at) > new Date());
+      await ses.cleanup();
+    },
+    displayName(id) {
+      return names.get(Number(id)) || 'Organisation owner';
+    },
   };
 }
 
-module.exports = { createAccountStore };
+module.exports = { createAccountStore, normaliseEmail, normalisePhone };

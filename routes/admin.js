@@ -380,7 +380,7 @@ router.get("/dashboard-data", verifyToken, async (req, res) => {
             });
         }
 
-        const query = "SELECT id, email, name, role, status, profileimage FROM users";
+        const query = "SELECT id, email, name, role, status, profileimage, created_at FROM users";
         const result = await client.execute(query, { prepare: true });
 
         const users = result.rows.map(row => ({
@@ -389,7 +389,9 @@ router.get("/dashboard-data", verifyToken, async (req, res) => {
             name: row.name,
             role: row.role,
             status: row.status,
-            profileimage: row.profileimage || null
+            profileimage: row.profileimage || null,
+            // Real sign-up date (null for old rows created before it was recorded)
+            created_at: row.created_at ? row.created_at.toISOString() : null
         }));
 
         res.json({

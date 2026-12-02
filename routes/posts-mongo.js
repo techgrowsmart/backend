@@ -1,6 +1,21 @@
 const express = require('express');
 const router = express.Router();
 const verifyToken = require('../utils/verifyToken');
+
+// This router is also mounted by the organisation portal at /api/org/thoughts,
+// which authenticates with its own (separately signed) token first and sets
+// req.orgThoughtsUser. Main app requests still go through verifyToken.
+const authenticate = (req, res, next) => {
+  if (req.orgThoughtsUser) {
+    req.user = req.orgThoughtsUser;
+    return next();
+  }
+  return verifyToken(req, res, next);
+};
+
+// Organisation authors carry their display name/logo on the request; everyone
+// else is looked up in the student/teacher user tables.
+const resolveAuthorProfile = (req) => req.user.profile || getUserProfile(req.user.email);
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
@@ -174,7 +189,7 @@ function saveBase64Image(base64String, filename) {
 }
 
 // Create a new post (any authenticated user)
-router.post('/create', verifyToken, async (req, res) => {
+router.post('/create', authenticate, async (req, res) => {
   try {
     const { content, tags, postImage } = req.body;
     const userEmail = req.user.email;
@@ -191,7 +206,7 @@ router.post('/create', verifyToken, async (req, res) => {
     }
 
     // Get user profile information
-    const userProfile = await getUserProfile(userEmail);
+    const userProfile = await resolveAuthorProfile(req);
     if (!userProfile) {
       return res.status(404).json({
         success: false,
@@ -281,7 +296,7 @@ router.post('/create', verifyToken, async (req, res) => {
 });
 
 // Get all posts (for both teachers and students)
-router.get('/all', verifyToken, async (req, res) => {
+router.get('/all', authenticate, async (req, res) => {
   try {
     const userEmail = req.user.email;
     const posts = await Post.find({})
@@ -334,7 +349,7 @@ router.get('/all', verifyToken, async (req, res) => {
 });
 
 // Get my posts only
-router.get('/my', verifyToken, async (req, res) => {
+router.get('/my', authenticate, async (req, res) => {
   try {
     const userEmail = req.user.email;
     const posts = await Post.find({ author_email: userEmail })
@@ -380,7 +395,7 @@ router.get('/my', verifyToken, async (req, res) => {
 // IMPORTANT: this route must stay registered BEFORE the generic
 // GET /:postId route below it, otherwise Express will treat
 // "feed" as a postId value and this will never be reached.
-router.get('/feed/following', verifyToken, async (req, res) => {
+router.get('/feed/following', authenticate, async (req, res) => {
   try {
     const userEmail = req.user.email;
 
@@ -437,7 +452,7 @@ router.get('/feed/following', verifyToken, async (req, res) => {
 // postId — the server resolves which teacher wrote it and follows them.
 // This is intentional: it prevents a client from following an arbitrary
 // email address that didn't come from an actual Thought.
-router.post('/:postId/follow-author', verifyToken, async (req, res) => {
+router.post('/:postId/follow-author', authenticate, async (req, res) => {
   try {
     const { postId } = req.params;
     const followerEmail = req.user.email;
@@ -489,7 +504,7 @@ router.post('/:postId/follow-author', verifyToken, async (req, res) => {
 });
 
 // Unfollow the author of a specific post
-router.delete('/:postId/follow-author', verifyToken, async (req, res) => {
+router.delete('/:postId/follow-author', authenticate, async (req, res) => {
   try {
     const { postId } = req.params;
     const followerEmail = req.user.email;
@@ -565,7 +580,7 @@ router.get('/', async (req, res) => {
 });
 
 // Like a post (both teachers and students)
-router.post('/:postId/like', verifyToken, async (req, res) => {
+router.post('/:postId/like', authenticate, async (req, res) => {
   try {
     const { postId } = req.params;
     const userEmail = req.user.email;
@@ -622,7 +637,7 @@ router.post('/:postId/like', verifyToken, async (req, res) => {
 });
 
 // Unlike a post (both teachers and students)
-router.delete('/:postId/like', verifyToken, async (req, res) => {
+router.delete('/:postId/like', authenticate, async (req, res) => {
   try {
     const { postId } = req.params;
     const userEmail = req.user.email;
@@ -657,7 +672,7 @@ router.delete('/:postId/like', verifyToken, async (req, res) => {
 });
 
 // Add comment to a post (both teachers and students)
-router.post('/:postId/comments', verifyToken, async (req, res) => {
+router.post('/:postId/comments', authenticate, async (req, res) => {
   try {
     const { postId } = req.params;
     const { content } = req.body;
@@ -681,7 +696,7 @@ router.post('/:postId/comments', verifyToken, async (req, res) => {
     }
 
     // Get user profile information
-    const userProfile = await getUserProfile(userEmail);
+    const userProfile = await resolveAuthorProfile(req);
     if (!userProfile) {
       return res.status(404).json({
         success: false,
@@ -746,7 +761,7 @@ router.post('/:postId/comments', verifyToken, async (req, res) => {
 });
 
 // Get comments for a post (both teachers and students)
-router.get('/:postId/comments', verifyToken, async (req, res) => {
+router.get('/:postId/comments', authenticate, async (req, res) => {
   try {
     const { postId } = req.params;
 
@@ -782,7 +797,7 @@ router.get('/:postId/comments', verifyToken, async (req, res) => {
 });
 
 // Get a single post with full details (both teachers and students)
-router.get('/:postId', verifyToken, async (req, res) => {
+router.get('/:postId', authenticate, async (req, res) => {
   try {
     const { postId } = req.params;
     const userEmail = req.user.email;
@@ -831,7 +846,7 @@ router.get('/:postId', verifyToken, async (req, res) => {
 });
 
 // Get likes for a post (both teachers and students)
-router.get('/:postId/likes', verifyToken, async (req, res) => {
+router.get('/:postId/likes', authenticate, async (req, res) => {
   try {
     const { postId } = req.params;
     
@@ -877,7 +892,7 @@ router.get('/:postId/likes', verifyToken, async (req, res) => {
 });
 
 // Delete a post (author only, within 24 hours)
-router.delete('/:postId', verifyToken, async (req, res) => {
+router.delete('/:postId', authenticate, async (req, res) => {
   try {
     const { postId } = req.params;
     const userEmail = req.user.email;

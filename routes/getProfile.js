@@ -136,7 +136,8 @@ router.post("/teacherProfile", verifyToken, async (req, res) => {
         const teacherQuery = `
             SELECT email, name, profilepic, introduction, qualifications,
                 category, tuitions, teachingmode, workexperience, university,
-                pastuniversity, isspotlight, spotlight_type, subscription_expiry, profilelink, expertised
+                pastuniversity, isspotlight, spotlight_type, subscription_expiry, profilelink, expertised,
+                statename, city, town
             FROM teachers1
             WHERE email = ?
         `;
@@ -168,6 +169,9 @@ router.post("/teacherProfile", verifyToken, async (req, res) => {
             profileLink: "",
             profileLinks: [],
             location: "", // ✅ ADD THIS FIELD
+            stateName: "",
+            city: "",
+            town: "",
             isSpotlight: false, // ✅ ADD THIS FIELD
             spotlightType: "",
             subscriptionExpiry: null
@@ -238,6 +242,9 @@ router.post("/teacherProfile", verifyToken, async (req, res) => {
                     return [raw];
                 })(),
                 location: "", // ✅ INITIALIZE EMPTY
+                stateName: teacher.statename || "",
+                city: teacher.city || "",
+                town: teacher.town || "",
                 isspotlight: teacher.isspotlight || false, // ✅ ADD THIS LINE
                 spotlightType: teacher.spotlight_type || "",
                 subscriptionExpiry: teacher.subscription_expiry || null

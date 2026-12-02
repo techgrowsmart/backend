@@ -7,6 +7,16 @@ const { s3 } = require("./../config/s3")
 const verifyToken = require('./../utils/verifyToken')
 const { syncProfileImageToUsers } = require('../utils/syncProfileImage');
 const { parseProfileTags } = require('../utils/profileTags');
+const { validateIndiaLocation } = require('./indiaLocations');
+
+// When the profile screen sends city/town, the State / City / Town choice must
+// match the advertising portal's location data. Returns an error message or null.
+const studentLocationError = ({ stateName, city, town }) => {
+    if (city === undefined && town === undefined) return null;
+    const value = { stateName: String(stateName || "").trim(), city: String(city || "").trim(), town: String(town || "").trim() };
+    if (!value.stateName || !value.city || !value.town) return "Select your state / union territory, city / district and town / locality";
+    return validateIndiaLocation(value);
+};
 
 const upload = multer({
     storage: multerS3({
@@ -59,6 +69,8 @@ router.post(
                     .status(400)
                     .json({ message: "❌ Profile image is required" });
             }
+            const locationError = studentLocationError({ stateName, city, town });
+            if (locationError) return res.status(400).json({ message: locationError });
             console.log(3)
             const profileImageUrl = req.file.location;
 
@@ -165,6 +177,8 @@ router.post(
                     .status(400)
                     .json({ message: "❌ Email, name, and DOB are required" });
             }
+            const locationError = studentLocationError({ stateName, city, town });
+            if (locationError) return res.status(400).json({ message: locationError });
             console.log(3)
 
             const findUserQuery = "SELECT id FROM users WHERE email = ? ALLOW FILTERING";

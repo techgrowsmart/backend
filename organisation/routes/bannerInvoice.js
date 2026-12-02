@@ -12,6 +12,11 @@ function bannerInvoicePdf(invoice) {
     'No separate tax line is configured. This receipt is not a GST tax invoice.',
     ...(invoice.mode === 'TEST PAYMENT' ? ['Razorpay test transaction - no real funds collected.'] : []),
   ];
+  return pdfFromLines(lines);
+}
+
+// Renders plain text lines into a minimal A4 PDF (Helvetica, auto-wrapped and paginated).
+function pdfFromLines(lines) {
   const ascii = line => line.replace(/[^\x20-\x7e]/g, '?');
   const wrapped = lines.flatMap(line => {
     const value = ascii(line); const result = [];
@@ -39,4 +44,4 @@ function bannerInvoicePdf(invoice) {
   return Buffer.from(pdf);
 }
 
-module.exports = { bannerInvoicePdf };
+module.exports = { bannerInvoicePdf, pdfFromLines };

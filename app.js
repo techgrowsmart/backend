@@ -69,7 +69,8 @@ const corsOptions = {
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
 
-app.use(bodyParser.json({ limit: '10mb' }));
+// The organisation portal's Razorpay webhook verifies its signature against the raw request bytes.
+app.use(bodyParser.json({ limit: '10mb', verify: (req, _res, buffer) => { if (req.originalUrl.startsWith('/api/org/')) req.rawBody = buffer; } }));
 app.use(bodyParser.urlencoded({ extended: true, limit: '10mb' }));
 
 // Initialize MongoDB connection
@@ -116,8 +117,10 @@ app.use(bodyParser.urlencoded({ limit: "50mb", extended: true }));
 
 // Organisation registration & advertising portal (see organisation/index.js).
 // Mounted before the other /api routes so their middleware never handles /api/org.
-const { createOrganisationPortal } = require('./organisation');
+const { createOrganisationPortal, getTeacherOrganisationsRouter } = require('./organisation');
 app.use('/api/org', createOrganisationPortal({ basePath: '/api/org' }));
+// Teachers browse organisations, request to join and accept invitations (teacher app token).
+app.use('/api/teacher-organisations', verifyToken, getTeacherOrganisationsRouter());
 
 // Static file serving with CORS headers for cross-origin image loading
 app.use("/uploads", (req, res, next) => {
@@ -222,6 +225,8 @@ const teacherInfoRoutes = require("./routes/students/teacherInfo.js"); //for tea
 const teacherSearch = require("./routes/students/teacherSearch") // review based teacher search
 const studentSearch = require("./routes/teachers/studentSearch") // teacher-facing student search
 const valuesToselect = require("./routes/boardsValues")
+const indiaLocations = require("./routes/indiaLocations") // State / City / Town lists (same data as the advertising portal)
+const { validateIndiaLocation } = indiaLocations;
 const favoritesRoutes = require("./routes/favorites");
 const testAuthRoutes = require('./routes/test-auth');
 const {v4: uuidv4} = require("uuid");
@@ -242,6 +247,7 @@ app.use("/api/auth", authRoutes);
 app.use('/api', updateRoleRouter);
 app.use("/api",getProfie)
 app.use("/api",valuesToselect)
+app.use("/api", indiaLocations)
 // Review based teacher search – registered before /api/teachers so that the
 // /teachers/search alias is not swallowed by the teachers router.
 app.use("/api",teacherSearch)
@@ -604,6 +610,19 @@ const createTeachersTable1 = async () => {
       console.log("✅ expertised column already exists in teachers1 table");
     } else {
       console.error("❌ Error adding expertised to teachers1 table:", err.message);
+    }
+  }
+  // Teacher location: State / union territory, City / district, Town / locality
+  for (const column of ["statename", "city", "town"]) {
+    try {
+      await client.execute(`ALTER TABLE teachers1 ADD ${column} TEXT;`);
+      console.log(`✅ Added ${column} column to teachers1 table`);
+    } catch (err) {
+      if (err.message.includes('already') || err.message.includes('existing') || err.message.includes('conflicts')) {
+        console.log(`✅ ${column} column already exists in teachers1 table`);
+      } else {
+        console.error(`❌ Error adding ${column} to teachers1 table:`, err.message);
+      }
     }
   }
 };
@@ -1021,10 +1040,29 @@ app.post("/api/teacherss",  upload.single("profileimage"), async (req, res) => {
     expertised,
     profileLink,
     profileLinks,
+    stateName,
+    city,
+    town,
   } = req.body;
 console.log("Cate",req.body)
   if (!fullName || !email || !category) {
     return res.status(400).json({ error: "Full name, email, and category are required" });
+  }
+
+  // Location is only touched when the client sent it, so other screens that save
+  // through this endpoint (e.g. CreateClass) don't wipe it. When sent, all three are required.
+  const locationSent = stateName !== undefined || city !== undefined || town !== undefined;
+  const teacherLocation = {
+    stateName: String(stateName || "").trim(),
+    city: String(city || "").trim(),
+    town: String(town || "").trim(),
+  };
+  if (locationSent) {
+    if (!teacherLocation.stateName || !teacherLocation.city || !teacherLocation.town) {
+      return res.status(400).json({ error: "Select your state / union territory, city / district and town / locality" });
+    }
+    const locationError = validateIndiaLocation(teacherLocation);
+    if (locationError) return res.status(400).json({ error: locationError });
   }
 
   // Optional featured links (up to 3): only http(s) URLs, so nothing like "javascript:" reaches students.
@@ -1147,6 +1185,14 @@ console.log("Cate",req.body)
       await client.execute(
         "UPDATE teachers1 SET profilelink = ? WHERE email = ? AND name = ?",
         [safeProfileLink, email, fullName],
+        { prepare: true }
+      );
+    }
+
+    if (locationSent) {
+      await client.execute(
+        "UPDATE teachers1 SET statename = ?, city = ?, town = ? WHERE email = ? AND name = ?",
+        [teacherLocation.stateName, teacherLocation.city, teacherLocation.town, email, fullName],
         { prepare: true }
       );
     }

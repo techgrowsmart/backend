@@ -15,18 +15,24 @@ function organisationJwtSecret() {
 }
 
 function createAuthenticate(accounts, secret) {
-  return function authenticate(req, res, next) {
-    const token = req.headers.authorization?.replace('Bearer ', '');
-    if (!token) return res.status(401).json({ error: 'No token provided' });
-    let decoded;
+  return async function authenticate(req, res, next) {
     try {
-      decoded = jwt.verify(token, secret);
-    } catch {
-      return res.status(401).json({ error: 'Invalid token' });
+      const token = req.headers.authorization?.replace('Bearer ', '');
+      if (!token) return res.status(401).json({ error: 'No token provided' });
+      let decoded;
+      try {
+        decoded = jwt.verify(token, secret);
+      } catch {
+        return res.status(401).json({ error: 'Invalid token' });
+      }
+      const session = await accounts.findSession(token);
+      if (!session) return res.status(401).json({ error: 'Invalid or expired token' });
+      req.user = { id: decoded.userId, email: decoded.email, role: decoded.role };
+      next();
+    } catch (error) {
+      console.error('Auth middleware error:', error);
+      res.status(500).json({ error: 'Authentication error' });
     }
-    if (!accounts.findSession(token)) return res.status(401).json({ error: 'Invalid or expired token' });
-    req.user = { id: decoded.userId, email: decoded.email, role: decoded.role };
-    next();
   };
 }
 

@@ -19,7 +19,7 @@ const postSchema = new mongoose.Schema({
   author_role: {
     type: String,
     required: true,
-    enum: ['teacher', 'student']
+    enum: ['teacher', 'student', 'organisation']
   },
   author_profile_pic: {
     type: String,
@@ -100,7 +100,7 @@ const postCommentSchema = new mongoose.Schema({
   author_role: {
     type: String,
     required: true,
-    enum: ['teacher', 'student']
+    enum: ['teacher', 'student', 'organisation']
   },
   author_profile_pic: {
     type: String,
@@ -177,7 +177,7 @@ const commentReplySchema = new mongoose.Schema({
   author_role: {
     type: String,
     required: true,
-    enum: ['teacher', 'student']
+    enum: ['teacher', 'student', 'organisation']
   },
   author_profile_pic: {
     type: String,
