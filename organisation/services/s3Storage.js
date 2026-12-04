@@ -63,8 +63,12 @@ function writeLocal(key, buffer) {
   return filePath;
 }
 
+// Every file is kept on local disk as well as in S3. A key can be allowed to write but
+// refused to read (AWS's compromised-key quarantine does exactly this), so a successful
+// S3 upload alone does not mean the file can be shown later.
 async function uploadToStorage(key, buffer, contentType) {
   initS3();
+  const filePath = writeLocal(key, buffer);
   if (useS3) {
     try {
       const { PutObjectCommand } = require('@aws-sdk/client-s3');
@@ -74,11 +78,14 @@ async function uploadToStorage(key, buffer, contentType) {
       logS3Failure('upload', key, err);
     }
   }
-  return writeLocal(key, buffer);
+  return filePath;
 }
 
 async function getFromStorage(key) {
   initS3();
+  // Stored keys never change content, so the local copy (when present) is always current.
+  const localCopy = localPath(key);
+  if (existsSync(localCopy)) return readFileSync(localCopy);
   let s3Error = null;
   if (useS3) {
     try {
@@ -86,13 +93,17 @@ async function getFromStorage(key) {
       const response = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
       const chunks = [];
       for await (const chunk of response.Body) chunks.push(chunk);
-      return Buffer.concat(chunks);
+      const buffer = Buffer.concat(chunks);
+      // Keep a local copy so later reads do not depend on S3.
+      try { writeLocal(key, buffer); } catch { /* disk full or read-only: serving still works */ }
+      return buffer;
     } catch (err) {
       if (!isMissing(err)) { s3Error = err; logS3Failure('read', key, err); }
     }
   }
-  const filePath = localPath(key);
-  if (existsSync(filePath)) return readFileSync(filePath);
+  // Uploads from the older file-based portal were saved under their bare media id.
+  const legacyPath = path.join(localDir(), path.basename(key));
+  if (/^[0-9a-f-]{36}$/i.test(path.basename(key)) && existsSync(legacyPath)) return readFileSync(legacyPath);
   if (s3Error) throw storageUnavailable(s3Error);
   return null;
 }
@@ -117,4 +128,25 @@ function getPublicUrl(key) {
   return null;
 }
 
-module.exports = { uploadToStorage, getFromStorage, deleteFromStorage, getPublicUrl, isS3Enabled: () => { initS3(); return useS3; } };
+// The real type of an uploaded file, read from its first bytes. The browser-supplied
+// mimetype is only a claim, so uploads are checked against this before they are stored.
+function detectFileType(buffer) {
+  if (!buffer || buffer.length < 12) return null;
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+  if (buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (buffer.toString('ascii', 0, 5) === '%PDF-') return 'application/pdf';
+  return null;
+}
+
+// Sends a stored file with headers that keep it from being sniffed as another type
+// and let the static portal (a different origin) show it in <img> tags.
+function sendStoredFile(res, buffer, { type, cache, filename, crossOrigin = false }) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', cache);
+  if (crossOrigin) res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  if (filename) res.setHeader('Content-Disposition', `inline; filename="${filename.replace(/[^a-zA-Z0-9._-]/g, '_')}"`);
+  res.type(type).send(buffer);
+}
+
+module.exports = { uploadToStorage, getFromStorage, deleteFromStorage, getPublicUrl, detectFileType, sendStoredFile, isS3Enabled: () => { initS3(); return useS3; } };

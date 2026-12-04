@@ -1,7 +1,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const { createBannerBilling, bannerGatewayConfig } = require('./bannerBilling');
-const { getFromStorage, uploadToStorage, deleteFromStorage } = require('../services/s3Storage');
+const { getFromStorage, uploadToStorage, deleteFromStorage, sendStoredFile } = require('../services/s3Storage');
 
 const defaults = [
   { id: 'mobile_home_top', device: 'mobile', name: 'Home · top banner', position: 'Above the learning feed', width: 1080, height: 360, rate: 150, increment: 10 },
@@ -97,8 +97,18 @@ function createBannerAdvertising(directory, activity, basePath, store, { gateway
 
   // ── Booking rules ───────────────────────────────────────────────────────────
   const holds = (c, now = Date.now()) => c.status === 'confirmed' || (c.status === 'pending_payment' && Date.parse(c.hold_expires_at) > now);
-  const overlaps = (c, placementId, start, end) => c.placement_id === placementId && Date.parse(c.starts_at) < end && start < Date.parse(c.ends_at);
-  const blockers = (inv, placementId, start, end, exceptId) => inv.campaigns.filter(c => c.id !== exceptId && holds(c) && overlaps(c, placementId, start, end));
+  // Growsmart app points are sold separately for the Mobile app and the Web portal.
+  // Bookings made before the platform choice existed have no platform and cover both.
+  const PLATFORMS = ['mobile', 'web'];
+  const samePlatform = (c, platform) => !c.platform || !platform || c.platform === platform;
+  const overlaps = (c, placementId, start, end, platform) => c.placement_id === placementId && samePlatform(c, platform) && Date.parse(c.starts_at) < end && start < Date.parse(c.ends_at);
+  const blockers = (inv, placementId, start, end, exceptId, platform) => inv.campaigns.filter(c => c.id !== exceptId && holds(c) && overlaps(c, placementId, start, end, platform));
+  /** The platform a request is for: required ('mobile' | 'web') for app points, ignored for older portal positions. */
+  function platformFor(p, value) {
+    if (!p.side) return undefined;
+    if (!PLATFORMS.includes(value)) fail('Choose Mobile app or Web portal.');
+    return value;
+  }
   const statusOf = c => c.status === 'pending_payment' && Date.parse(c.hold_expires_at) <= Date.now() ? 'expired' : c.status;
   const hoursOf = c => Array.from({ length: c.hours }, (_, i) => { const s = Date.parse(c.starts_at) + i * HOUR; return { starts_at: new Date(s).toISOString(), ends_at: new Date(s + HOUR).toISOString() }; });
 
@@ -116,9 +126,9 @@ function createBannerAdvertising(directory, activity, basePath, store, { gateway
   }
   function placementIn(inv, id) { const p = inv.placements.find(p => p.id === id); if (!p) fail('Choose a valid banner position.'); return p; }
 
-  function hourStates(inv, p, start, duration, organisationId) {
+  function hourStates(inv, p, start, duration, organisationId, platform) {
     return Array.from({ length: duration }, (_, i) => {
-      const s = start + i * HOUR, taken = blockers(inv, p.id, s, s + HOUR)[0];
+      const s = start + i * HOUR, taken = blockers(inv, p.id, s, s + HOUR, undefined, platform)[0];
       return { starts_at: new Date(s).toISOString(), ends_at: new Date(s + HOUR).toISOString(), available: !taken, mine: taken?.organisation_id === organisationId, held_until: taken && taken.status === 'pending_payment' ? taken.hold_expires_at : null };
     });
   }
@@ -154,7 +164,7 @@ function createBannerAdvertising(directory, activity, basePath, store, { gateway
         if (c.status === 'confirmed') fail('This booking is already paid.', 409);
         if (c.status !== 'pending_payment') fail('This booking was cancelled. Please book again.', 409);
         if (Date.parse(c.starts_at) <= Date.now()) fail('This booking’s start time has passed. Please book a new time.', 409);
-        if (blockers(inv, c.placement_id, Date.parse(c.starts_at), Date.parse(c.ends_at), c.id).length) fail('Another organisation booked some of these hours after your hold ended. Cancel this booking and choose another time.', 409);
+        if (blockers(inv, c.placement_id, Date.parse(c.starts_at), Date.parse(c.ends_at), c.id, c.platform).length) fail('Another organisation booked some of these hours after your hold ended. Cancel this booking and choose another time.', 409);
         c.hold_expires_at = new Date(Math.max(Date.parse(c.hold_expires_at) || 0, Date.now() + holdMinutes() * 60000)).toISOString();
         return publicCampaign(c);
       });
@@ -167,7 +177,7 @@ function createBannerAdvertising(directory, activity, basePath, store, { gateway
         if (c.status === 'confirmed') return c.payment_id === payment.id ? { result: 'already' } : { refund: 'This booking was already paid by another payment.' };
         if (c.status !== 'pending_payment') return { refund: 'The booking was cancelled before payment completed.' };
         if (Date.parse(c.ends_at) <= Date.now()) { c.status = 'refunded'; return { refund: 'The booked time ended before payment completed.' }; }
-        if (blockers(inv, c.placement_id, Date.parse(c.starts_at), Date.parse(c.ends_at), c.id).length) { c.status = 'refunded'; return { refund: 'Another organisation booked these hours after the payment window ended.' }; }
+        if (blockers(inv, c.placement_id, Date.parse(c.starts_at), Date.parse(c.ends_at), c.id, c.platform).length) { c.status = 'refunded'; return { refund: 'Another organisation booked these hours after the payment window ended.' }; }
         Object.assign(c, { status: 'confirmed', order_id: payment.order_id, payment_id: payment.id, paid_at: new Date().toISOString() });
         return { result: 'confirmed', campaign: c };
       });
@@ -210,8 +220,9 @@ function createBannerAdvertising(directory, activity, basePath, store, { gateway
     try {
       const inv = await freshInventory();
       const p = placementIn(inv, req.query.placement_id);
+      const platform = platformFor(p, req.query.platform);
       const { start, duration } = schedule({ date: req.query.date, hour: req.query.hour, duration: req.query.duration });
-      const slots = hourStates(inv, p, start, duration, res.locals.workspace.organisation.id);
+      const slots = hourStates(inv, p, start, duration, res.locals.workspace.organisation.id, platform);
       res.json({ slots, rate: p.rate, total: p.rate * duration, available: slots.every(s => s.available), hold_minutes: holdMinutes(), server_time: new Date().toISOString() });
     } catch (e) { next(e); }
   });
@@ -252,13 +263,15 @@ function createBannerAdvertising(directory, activity, basePath, store, { gateway
       const campaign = await mutate(inv => {
         const p = placementIn(inv, req.body.placement_id);
         if (p.side && audience !== p.side) fail(`This publishing point is on the ${p.side === 'teacher' ? 'Teacher' : 'Student'} side. Choose ${p.side === 'teacher' ? 'Teacher' : 'Student'} side only.`);
-        const taken = blockers(inv, p.id, start, end);
+        if (p.side && !targeting) fail('State, city / district, town / locality and at least one education keyword are required.');
+        const platform = platformFor(p, req.body.platform);
+        const taken = blockers(inv, p.id, start, end, undefined, platform);
         if (taken.some(c => c.organisation_id === w.organisation.id)) fail('You already have a booking for some of these hours. Open My bookings to pay for or cancel it.', 409);
         if (taken.length) fail('Some of these hours were just booked by another organisation. Check the time again.', 409);
         const total = p.rate * duration;
         if (total !== expectedTotal) fail(`The price for this position is now ${p.rate} INR per hour (${total} INR total). Check the time again.`, 409);
         const c = {
-          id: crypto.randomUUID(), organisation_id: w.organisation.id, name, placement_id: p.id, audience, targeting,
+          id: crypto.randomUUID(), organisation_id: w.organisation.id, name, placement_id: p.id, platform, audience, targeting,
           target_url: target.href, creative_file: creative, mime_type: media.mime_type, file_name: media.file_name,
           starts_at: new Date(start).toISOString(), ends_at: new Date(end).toISOString(), hours: duration, rate: p.rate, total,
           status: 'pending_payment', hold_expires_at: new Date(Date.now() + holdMinutes() * 60000).toISOString(), created_at: new Date().toISOString(),
@@ -297,9 +310,8 @@ function createBannerAdvertising(directory, activity, basePath, store, { gateway
       const c = inv.campaigns.find(c => c.id === req.params.campaignId && c.organisation_id === res.locals.workspace.organisation.id);
       if (!c) return res.sendStatus(404);
       const buffer = await getFromStorage(`org-ads/${c.creative_file}`);
-      if (!buffer) return res.sendStatus(404);
-      res.setHeader('Cache-Control', 'private, max-age=300');
-      res.type(c.mime_type).send(buffer);
+      if (!buffer) return res.status(404).json({ error: 'This banner image is missing on the server.' });
+      sendStoredFile(res, buffer, { type: c.mime_type, cache: 'private, max-age=300' });
     } catch (e) { next(e); }
   });
 
@@ -315,20 +327,23 @@ function createBannerAdvertising(directory, activity, basePath, store, { gateway
   // Razorpay → GrowSmart server notification. Confirms bookings even if the advertiser's browser closed.
   publicRouter.post('/razorpay-webhook', billing.webhook);
 
-  // The confirmed booking showing in this placement right now, if any.
-  function current(inv, placementId) {
+  // The confirmed bookings showing in this placement right now (one per platform at most).
+  function live(inv, placementId) {
     const now = Date.now();
-    return inv.campaigns.find(c => c.placement_id === placementId && c.status === 'confirmed' && Date.parse(c.starts_at) <= now && now < Date.parse(c.ends_at));
+    return inv.campaigns.filter(c => c.placement_id === placementId && c.status === 'confirmed' && Date.parse(c.starts_at) <= now && now < Date.parse(c.ends_at));
   }
+  const PLATFORM_ALIASES = { mobile: 'mobile', ios: 'mobile', android: 'mobile', app: 'mobile', web: 'web' };
+  const viewerPlatform = value => PLATFORM_ALIASES[typeof value === 'string' ? value.trim().toLowerCase() : ''];
 
   const normalize = value => typeof value === 'string' ? value.trim().toLowerCase() : '';
   const bannerJson = (c, p) => ({ id: c.id, name: c.name, target_url: c.target_url, image_url: `${basePath}/public/advertising/creative/${c.id}`, width: p.width, height: p.height, placement_id: p.id, label: 'Advertisement' });
 
   /**
    * Does the booking currently showing in placement `p` target this viewer?
-   * viewer = { side, state, city, town, keywords: string[] }
+   * viewer = { side, platform, state, city, town, keywords: string[] }
    *
    * Growsmart app points (p.side set) are strict — the banner shows if and only if:
+   *   • the booking was made for the viewer's platform (Mobile app / Web portal),
    *   • the booking was made for this side (Teacher / Student),
    *   • the viewer's State / union territory, City / district AND Town / locality all equal the booking's, and
    *   • at least one booking keyword is in the viewer's "Expertised In" / "Interested In".
@@ -339,6 +354,7 @@ function createBannerAdvertising(directory, activity, basePath, store, { gateway
     const t = campaign.targeting;
     const keywords = new Set((viewer.keywords || []).map(normalize).filter(Boolean));
     if (p.side) {
+      if (campaign.platform && campaign.platform !== viewer.platform) return false;
       if (viewer.side !== p.side || campaign.audience !== p.side) return false;
       if (!t || !t.keywords?.length) return false;
       const locationOk = ['state', 'city', 'town'].every(key => normalize(t[key]) && normalize(t[key]) === normalize(viewer[key]));
@@ -363,9 +379,8 @@ function createBannerAdvertising(directory, activity, basePath, store, { gateway
       if (!p) return res.status(400).json({ error: 'Unknown placement.' });
       const side = req.query.audience ?? (p.side || 'student');
       if (side !== 'teacher' && side !== 'student') return res.status(400).json({ error: 'Choose a teacher or student display side.' });
-      const winner = current(inv, p.id);
-      const viewer = { side, state: req.query.state, city: req.query.city, town: req.query.town, keywords: normalize(req.query.keywords).split(',') };
-      const c = targets(winner, p, viewer) ? winner : undefined;
+      const viewer = { side, platform: viewerPlatform(req.query.platform), state: req.query.state, city: req.query.city, town: req.query.town, keywords: normalize(req.query.keywords).split(',') };
+      const c = live(inv, p.id).find(winner => targets(winner, p, viewer));
       res.setHeader('Cache-Control', 'no-store');
       res.json({ banner: c ? bannerJson(c, p) : null, refresh_in: refreshIn() });
     } catch (e) { next(e); }
@@ -408,10 +423,11 @@ function createBannerAdvertising(directory, activity, basePath, store, { gateway
       if (!p || !p.side) return res.status(400).json({ error: 'Unknown Growsmart app placement.' });
       res.setHeader('Cache-Control', 'no-store');
       const email = typeof req.user?.email === 'string' ? req.user.email.trim() : '';
-      const winner = current(inv, p.id);
-      if (!email || !winner) return res.json({ banner: null, refresh_in: refreshIn() });
-      const viewer = await loadViewer(p.side, email);
-      const c = targets(winner, p, viewer) ? winner : undefined;
+      const winners = live(inv, p.id);
+      if (!email || !winners.length) return res.json({ banner: null, refresh_in: refreshIn() });
+      // The app says which platform it runs on; location and keywords come from the saved profile.
+      const viewer = { ...(await loadViewer(p.side, email)), platform: viewerPlatform(req.query.platform) };
+      const c = winners.find(winner => targets(winner, p, viewer));
       res.json({ banner: c ? bannerJson(c, p) : null, refresh_in: refreshIn() });
     } catch (e) { next(e); }
   });
@@ -420,12 +436,10 @@ function createBannerAdvertising(directory, activity, basePath, store, { gateway
     try {
       const inv = await cachedInventory();
       const c = inv.campaigns.find(c => c.id === req.params.campaignId);
-      if (!c || current(inv, c.placement_id)?.id !== c.id) return res.sendStatus(404);
+      if (!c || !live(inv, c.placement_id).some(x => x.id === c.id)) return res.sendStatus(404);
       const buffer = await getFromStorage(`org-ads/${c.creative_file}`);
       if (!buffer) return res.sendStatus(404);
-      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.setHeader('Cache-Control', 'public, max-age=300');
-      res.type(c.mime_type).send(buffer);
+      sendStoredFile(res, buffer, { type: c.mime_type, cache: 'public, max-age=300', crossOrigin: true });
     } catch (e) { next(e); }
   });
 

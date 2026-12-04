@@ -251,15 +251,19 @@ function createWorkspaceRoutes({ directory, basePath, authenticate, accounts, de
       const w = res.locals.workspace;
       const id = crypto.randomUUID();
       const file = req.file;
+      const { uploadToStorage, detectFileType } = require('../services/s3Storage');
+      // Trust the file's bytes, not the name or browser-declared type (e.g. a renamed .heic or an HTML file).
+      const mimeType = detectFileType(file.buffer);
+      if (!mimeType) fail('This file is not a valid JPG, PNG, WebP image or PDF. Export it in one of those formats and upload it again.');
 
       // Store file in S3 (or local disk as fallback)
       const storageKey = `org-media/${w.organisation.id}/${id}`;
-      const { uploadToStorage } = require('../services/s3Storage');
-      await uploadToStorage(storageKey, file.buffer, file.mimetype);
+      await uploadToStorage(storageKey, file.buffer, mimeType);
 
-      const media = { id, file_name: file.originalname, mime_type: file.mimetype, file_size: file.size, media_type: file.mimetype === 'application/pdf' ? 'document' : 'photo', created_at: new Date().toISOString() };
+      const fileName = text(file.originalname, 200) || `upload-${id.slice(0, 8)}`;
+      const media = { id, file_name: fileName, mime_type: mimeType, file_size: file.size, media_type: mimeType === 'application/pdf' ? 'document' : 'photo', created_at: new Date().toISOString() };
       w.media.unshift({ ...media, s3_url: mediaUrl(w, media) });
-      await record(w, `Uploaded ${file.originalname}`);
+      await record(w, `Uploaded ${fileName}`);
       res.status(201).json(snapshot(w));
     } catch (error) {
       if (error instanceof multer.MulterError) return res.status(400).json({ error: 'Upload failed. Maximum file size is 5 MB.' });
@@ -271,13 +275,10 @@ function createWorkspaceRoutes({ directory, basePath, authenticate, accounts, de
     try {
       const media = res.locals.workspace.media.find(m => m.id === req.params.mediaId);
       if (!media) return res.status(404).json({ error: 'File not found.' });
-      const { getFromStorage } = require('../services/s3Storage');
+      const { getFromStorage, sendStoredFile } = require('../services/s3Storage');
       const buffer = await getFromStorage(`org-media/${res.locals.workspace.organisation.id}/${media.id}`);
-      if (!buffer) return res.status(404).json({ error: 'File not found.' });
-      res.setHeader('Content-Type', media.mime_type);
-      res.setHeader('Content-Disposition', `inline; filename="${media.file_name.replace(/[^a-zA-Z0-9._-]/g, '_')}"`);
-      res.setHeader('Cache-Control', 'private, max-age=300');
-      res.send(buffer);
+      if (!buffer) return res.status(404).json({ error: 'This image file is missing on the server. Upload it again.' });
+      sendStoredFile(res, buffer, { type: media.mime_type, cache: 'private, max-age=300', filename: media.file_name });
     } catch (error) { next(error); }
   });
 
@@ -497,11 +498,11 @@ function createWorkspaceRoutes({ directory, basePath, authenticate, accounts, de
       const w = await workspaceStore.findById(Number(req.params.id));
       const m = w?.media.find(m => m.id === req.params.mediaId && m.mime_type.startsWith('image/'));
       if (!w || snapshot(w).organisation.publication_status !== 'live' || !m) return res.sendStatus(404);
-      const { getFromStorage } = require('../services/s3Storage');
+      const { getFromStorage, sendStoredFile } = require('../services/s3Storage');
       const buffer = await getFromStorage(`org-media/${w.organisation.id}/${m.id}`);
       if (!buffer) return res.sendStatus(404);
-      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.type(m.mime_type).send(buffer);
+      // A media id never changes content, so browsers can reuse it; short enough that unpublishing takes effect soon.
+      sendStoredFile(res, buffer, { type: m.mime_type, cache: 'public, max-age=3600', crossOrigin: true });
     } catch (error) { next(error); }
   });
 

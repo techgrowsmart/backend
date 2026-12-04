@@ -49,7 +49,7 @@ const ok = (condition, message) => { assert.ok(condition, message); checks++; };
 const sign = (order, pay) => crypto.createHmac('sha256', process.env.BANNER_RAZORPAY_KEY_SECRET).update(`${order}|${pay}`).digest('hex');
 const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(Date.now() + 2 * 86400000));
 const targeting = { state: 'Karnataka', city: 'Bengaluru', town: 'Whitefield', keywords: ['NEET'] };
-const bookingFor = (org, extra = {}) => ({ name: `Academy ${org} banner`, placement_id: 'teacher_dashboard', date, hour: 9, duration: 2, media_id: `img${org}`, target_url: 'https://example.com', audience: 'teacher', targeting, expected_total: 240, ...extra });
+const bookingFor = (org, extra = {}) => ({ name: `Academy ${org} banner`, placement_id: 'teacher_dashboard', platform: 'mobile', date, hour: 9, duration: 2, media_id: `img${org}`, target_url: 'https://example.com', audience: 'teacher', targeting, expected_total: 240, ...extra });
 async function payFor(org, campaignId, paymentId) {
   const order = await call(`/org/${org}/campaigns/${campaignId}/order`, { method: 'POST', body: {} });
   payments.set(paymentId, { id: paymentId, order_id: order.order_id, amount: order.amount, currency: 'INR', status: 'captured' });
@@ -58,7 +58,7 @@ async function payFor(org, campaignId, paymentId) {
 
 try {
   // Book → order → verify → confirmed.
-  const quote = await call(`/org/1/availability?placement_id=teacher_dashboard&date=${date}&hour=9&duration=2`);
+  const quote = await call(`/org/1/availability?placement_id=teacher_dashboard&platform=mobile&date=${date}&hour=9&duration=2`);
   ok(quote.available && quote.total === 240 && quote.rate === 120, 'Availability quotes the fixed rate × hours');
   const created = await call('/org/1/campaigns', { method: 'POST', body: bookingFor(1), status: 201 });
   const booking = created.campaigns.find(c => c.id === created.created_id);
@@ -72,16 +72,34 @@ try {
   ok(after.campaigns.find(c => c.id === booking.id).status === 'confirmed', 'Booking shows as confirmed');
   await call(`/org/1/campaigns/${booking.id}/cancel`, { method: 'POST', body: {}, status: 409 });
   await call(`/org/1/campaigns/${booking.id}/order`, { method: 'POST', body: {}, status: 409 });
-  ok(!(await call(`/org/2/availability?placement_id=teacher_dashboard&date=${date}&hour=10&duration=1`)).available, 'Paid hours can never be booked by anyone else');
+  ok(!(await call(`/org/2/availability?placement_id=teacher_dashboard&platform=mobile&date=${date}&hour=10&duration=1`)).available, 'Paid hours can never be booked by anyone else');
 
   // Serving: only during the paid hours, only to the matching audience.
-  ok((await call('/public/active?placement_id=teacher_dashboard&audience=teacher&state=Karnataka&city=Bengaluru&town=Whitefield&keywords=neet')).banner === null, 'A paid booking is not served before it starts');
+  ok((await call('/public/active?placement_id=teacher_dashboard&platform=mobile&audience=teacher&state=Karnataka&city=Bengaluru&town=Whitefield&keywords=neet')).banner === null, 'A paid booking is not served before it starts');
   await ads._mutate(inv => { const c = inv.campaigns.find(c => c.id === booking.id); c.starts_at = new Date(Date.now() - 60000).toISOString(); c.ends_at = new Date(Date.now() + 3600000).toISOString(); });
-  const live = await call('/public/active?placement_id=teacher_dashboard&audience=teacher&state=Karnataka&city=Bengaluru&town=Whitefield&keywords=neet');
+  const live = await call('/public/active?placement_id=teacher_dashboard&platform=mobile&audience=teacher&state=Karnataka&city=Bengaluru&town=Whitefield&keywords=neet');
   ok(live.banner?.id === booking.id && live.banner.image_url === `/api/org/public/advertising/creative/${booking.id}`, 'The paid banner is served during its hours');
   const served = await call(`/public/creative/${booking.id}`);
   ok(Buffer.compare(served, image) === 0, 'The served image is exactly the uploaded banner');
-  ok((await call('/public/active?placement_id=teacher_dashboard&audience=teacher&state=Karnataka&city=Mysuru&town=Whitefield&keywords=neet')).banner === null, 'Other towns do not see it');
+  ok((await call('/public/active?placement_id=teacher_dashboard&platform=mobile&audience=teacher&state=Karnataka&city=Mysuru&town=Whitefield&keywords=neet')).banner === null, 'Other towns do not see it');
+  ok((await call('/public/active?placement_id=teacher_dashboard&platform=mobile&audience=teacher&state=Karnataka&city=Bengaluru&town=Whitefield&keywords=jee main')).banner === null, 'Viewers without a matching keyword do not see it');
+  ok((await call('/public/active?placement_id=teacher_dashboard&platform=mobile&audience=student&state=Karnataka&city=Bengaluru&town=Whitefield&keywords=neet')).banner === null, 'The other side does not see it');
+  ok((await call('/public/active?placement_id=teacher_dashboard&platform=web&audience=teacher&state=Karnataka&city=Bengaluru&town=Whitefield&keywords=neet')).banner === null, 'A Mobile app booking is not shown on the Web portal');
+  ok((await call('/public/active?placement_id=teacher_dashboard&audience=teacher&state=Karnataka&city=Bengaluru&town=Whitefield&keywords=neet')).banner === null, 'A viewer that does not say its platform does not see it');
+
+  // Platforms are booked separately: the same point and hour is still free on the Web portal.
+  await call(`/org/2/availability?placement_id=teacher_dashboard&date=${date}&hour=9&duration=1`, { status: 400 });
+  await call('/org/2/campaigns', { method: 'POST', body: bookingFor(2, { platform: undefined, hour: 12, duration: 1, expected_total: 120 }), status: 400 });
+  await call('/org/2/campaigns', { method: 'POST', body: bookingFor(2, { targeting: undefined, hour: 12, duration: 1, expected_total: 120 }), status: 400 });
+  ok((await call(`/org/2/availability?placement_id=teacher_dashboard&platform=web&date=${date}&hour=9&duration=2`)).available, 'Web portal hours are separate from Mobile app hours');
+  const webBooking = await call('/org/2/campaigns', { method: 'POST', body: bookingFor(2, { platform: 'web' }), status: 201 });
+  ok(webBooking.campaigns.find(c => c.id === webBooking.created_id).platform === 'web', 'The booking stores the chosen platform');
+  const webPay = await payFor(2, webBooking.created_id, 'pay_web');
+  await call(`/org/2/campaigns/${webBooking.created_id}/verify`, { method: 'POST', body: webPay.body });
+  await ads._mutate(inv => { const c = inv.campaigns.find(c => c.id === webBooking.created_id); c.starts_at = new Date(Date.now() - 60000).toISOString(); c.ends_at = new Date(Date.now() + 3600000).toISOString(); });
+  ok((await call('/public/active?placement_id=teacher_dashboard&platform=web&audience=teacher&state=Karnataka&city=Bengaluru&town=Whitefield&keywords=neet')).banner?.id === webBooking.created_id, 'The Web booking shows on the Web portal');
+  ok((await call('/public/active?placement_id=teacher_dashboard&platform=mobile&audience=teacher&state=Karnataka&city=Bengaluru&town=Whitefield&keywords=neet')).banner?.id === booking.id, 'The Mobile booking still shows in the Mobile app');
+  ok(Buffer.compare(await call(`/public/creative/${webBooking.created_id}`), image) === 0, 'Both live bookings serve their images');
 
   // Payment after the hold lapsed and another organisation took the hours → automatic full refund.
   const late = await call('/org/3/campaigns', { method: 'POST', body: bookingFor(3, { hour: 14, duration: 1, expected_total: 120 }), status: 201 });
@@ -98,7 +116,7 @@ try {
   const lapsed = await call('/org/5/campaigns', { method: 'POST', body: bookingFor(5, { hour: 16, duration: 1, expected_total: 120 }), status: 201 });
   await ads._mutate(inv => { inv.campaigns.find(c => c.id === lapsed.created_id).hold_expires_at = new Date(Date.now() - 1000).toISOString(); });
   ok((await call('/org/5')).campaigns.find(c => c.id === lapsed.created_id).status === 'expired', 'An unpaid hold lapses');
-  ok((await call(`/org/6/availability?placement_id=teacher_dashboard&date=${date}&hour=16&duration=1`)).available, 'Lapsed hours are free for others');
+  ok((await call(`/org/6/availability?placement_id=teacher_dashboard&platform=mobile&date=${date}&hour=16&duration=1`)).available, 'Lapsed hours are free for others');
   const lapsedPay = await payFor(5, lapsed.created_id, 'pay_lapsed');
   ok((await call(`/org/5/campaigns/${lapsed.created_id}/verify`, { method: 'POST', body: lapsedPay.body })).invoice.status === 'paid', 'Paying a lapsed booking whose hours are still free confirms it');
 
